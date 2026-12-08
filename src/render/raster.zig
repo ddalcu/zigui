@@ -190,9 +190,9 @@ fn blurRect(
     yy = 0;
     while (yy < sh) : (yy += 1) boxLine(src, tmp, yy * sw, 1, sw, sbr);
 
-    // Vertical box pass tmp -> src, only for the columns that get written back
-    // (src is free again once the horizontal pass has read it).
+    // Vertical box pass tmp -> src, only for the columns sampled on writeback.
     var c0: usize = @intCast(@divTrunc(@as(i64, b.x0) - ex0, @as(i64, @intCast(f))));
+    if (f > 1) c0 -|= 1; // Bilinear sampling can reach the previous column.
     const c1: usize = @min(sw, @as(usize, @intCast(@divTrunc(@as(i64, b.x1) - ex0 - 1, @as(i64, @intCast(f))))) + 2);
     while (c0 < c1) : (c0 += 1) boxLine(tmp, src, c0, sw, sh, sbr);
 
@@ -752,6 +752,21 @@ test "raster: blur_rect averages its region and leaves the outside untouched" {
     // outside the rect the stripes are pristine
     try testing.expect(fb.at(0, 0).approxEql(Color.black, 0.02));
     try testing.expect(fb.at(1, 0).approxEql(Color.white, 0.02));
+}
+
+test "raster: downsampled blur_rect blurs the left bilinear column" {
+    var fb = try Framebuffer.init(testing.allocator, 40, 40);
+    defer fb.deinit();
+    fb.clear(Color.black);
+    @memset(fb.pixels[16 * fb.width .. 18 * fb.width], Color.white);
+
+    var c = Canvas.init(testing.allocator);
+    defer c.deinit();
+    try c.blurRect(.{ .x = 16, .y = 16, .width = 4, .height = 4 }, 0, 16, Color.transparent);
+    try renderCanvas(&fb, &c);
+
+    // At 2x downsampling, both sampled rows average one white row out of 17.
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 17.0), fb.at(16, 17).r, 1e-6);
 }
 
 test "raster: blur_rect tint shifts the region toward the tint color" {

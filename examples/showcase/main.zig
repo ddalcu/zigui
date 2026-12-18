@@ -618,7 +618,7 @@ fn body(st: *AppState) zigui.View {
         zigui.Icon(.info, 28, t().colors.accent),
         zigui.Text("Heads up").font(.headline),
         zigui.WrappedText("A centered alert. Long unbreakable tokens wrap too: " ++
-            "/Users/david/models/unsloth/FLUX.2-klein-4B-GGUF.safetensors"),
+            "/Users/me/models/unsloth/FLUX.2-klein-4B-GGUF.safetensors"),
         zigui.ButtonRoled("OK", .prominent, zigui.actionCtx(AppState, st, AppState.closeAlert)).frameMaxWidth(),
     }).spacing(12).padding(20).frameWidth(300);
 

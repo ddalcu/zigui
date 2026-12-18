@@ -30,6 +30,18 @@ chat/image/video/voice desktop app:
 
 ![zig-ai](docs/zig-ai.png)
 
+### Zii desktop app
+
+Zii is a desktop AI assistant built with zigui. In this demo, the agent writes
+a shell script and runs it. Expandable cards show the command and its output
+inside the conversation.
+
+![Zii in dark mode showing the agent writing hello.sh and running it to print hello](docs/zii-agent.png)
+
+| Chat with Markdown and syntax highlighting | Interface settings with theme and text controls |
+|---|---|
+| [![Zii chat showing a nested list and a Python code block](docs/zii-chat.png)](docs/zii-chat.png) | [![Zii settings showing appearance, accent color, text size and chat width](docs/zii-settings.png)](docs/zii-settings.png) |
+
 ## Why
 
 SwiftUI is the gold standard for ergonomic, good-looking native UI — but it is

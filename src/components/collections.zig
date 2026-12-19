@@ -81,7 +81,8 @@ pub fn SidebarStyled(items: []const SidebarItem, selection: Binding(i64), style:
         }
         rows[i] = rowv;
     }
-    return view.makeStackFromSlice(.vertical, 2, .leading, rows).frameMaxWidth();
+    // One focus group: the arrow keys walk the source list.
+    return view.makeStackFromSlice(.vertical, 2, .leading, rows).frameMaxWidth().focusGroup();
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +105,9 @@ pub fn RadioGroup(selection: Binding(i64), options: []const []const u8) View {
             .frameMaxWidth()
             .onTap(view.selectAction(selection, @intCast(i)));
     }
-    return view.makeStackFromSlice(.vertical, 8, .leading, rows).frameMaxWidth();
+    // One focus group, like a native radio group: the arrow keys move between
+    // the options (Enter/Space selects).
+    return view.makeStackFromSlice(.vertical, 8, .leading, rows).frameMaxWidth().focusGroup();
 }
 
 /// The 16×16 radio dot: an accent-filled disc with a white center when selected,

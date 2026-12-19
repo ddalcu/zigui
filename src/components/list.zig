@@ -22,5 +22,6 @@ pub fn List(rows: anytype) View {
         }
     }
     const stack = view.makeStackFromSlice(.vertical, 0, .leading, with_dividers);
-    return view.ScrollView(stack);
+    // Tappable rows share one focus group (the arrow keys walk the list).
+    return view.ScrollView(stack).focusGroup();
 }

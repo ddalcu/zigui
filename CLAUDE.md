@@ -455,6 +455,68 @@ subtree (drops it and its descendants). The **native platform bridge**
 (NSAccessibility / AT-SPI / UIA) that consumes this tree is still a separable
 follow-up in `app.zig`/`src/platform/`.
 
+### Full keyboard access — focus ring + traversal (`navigate`, `escapeFocus`)
+`focusedField`/`setFocus` stay what they always were — the *caret* focus typing
+is routed to. Keyboard navigation is a second, wider model on top:
+
+- **The ring is collected during paint.** `registerFocus` appends a
+  `FocusItem{rect, role, label, action, key, group, radius}` to a thread-local
+  list (`g_focus_items`), so the traversal order **is** build order — the same
+  trick the hit-region list uses. `render` clears it at the top of the frame and,
+  at the bottom, calls `resolveFocus` (re-anchor + a11y mark) and
+  `paintFocusRing`. Controls register where they already append their hit
+  regions: `paintContent`'s arms (button, toggle, slider, stepper, textfield,
+  text editor, icon button, picker segments) and `paint` itself for any
+  `onTap` view (list/sidebar/radio rows, menu rows). **Disabled (`.disabled`) and
+  hidden controls (`.accessibilityHidden`, `revealOnHover`, culled by
+  `ctx.visible`) are never registered**, so they drop out of the order exactly
+  like they drop out of hit testing.
+- **Focus is a `u64` key, not an index.** `focusKeyFor` derives it from the
+  action payload — the `State`/`TextFieldState` pointer behind the control, or a
+  stateless button's callback pointer plus its ordinal among look-alikes — so
+  focus survives a rebuilt view tree and a control keeps focus when its siblings
+  change. `.focusId(n)` overrides it; `resolveFocus` drops focus when the key
+  vanishes (the control was removed or disabled).
+- **`navigate(NavKey)`** is the one entry point the app calls:
+  `next`/`prev` (Tab/Shift-Tab, wrap at the ends), `up`/`down`/`left`/`right`
+  (arrows), `activate` (Enter/Space) and `escape`. Arrows first let a focused
+  slider/stepper adjust its own value, then hop **inside the focused control's
+  focus group** (wrapping inside it, never out); `Tab` is never confined.
+  `activateFocused` performs the item's existing `HitAction` at its center
+  (buttons fire, toggles flip, segments/rows select; a text field submits
+  through `submitFocused`; sliders/steppers consume nothing because a synthetic
+  click would jump their value). `escapeFocus` drops focus, else dismisses the
+  top-most overlay through the same `dismiss` binding the scrim taps (the drain
+  re-collects those into `g_overlay_dismiss` each frame).
+- **Groups.** `.focusGroup()` marks a subtree; `paint` assigns it a fresh id
+  (`Context.focus_group`, inherited like `disabled`). `RadioGroup`, `Sidebar`,
+  `List`, the lazy grids and every `Picker` (so `TabView`'s bar) already opt in;
+  wrap custom row groups the same way.
+- **The ring is keyboard-only.** `FocusMode` is `.keyboard` after `navigate`,
+  `.pointer` after any `dispatchTap` (which also moves focus to the clicked
+  control, so Tab continues from there), and `paintFocusRing` returns early
+  unless it is `.keyboard` — a pointer user never sees a ring. The macOS theme
+  draws it with `Painter.focusRing` (the same accent halo + 2pt `selection` rim a
+  focused field gets); themes without one fall back to a plain 2pt rim. **Text
+  fields are skipped** — `Painter.field` already draws their focused rim and
+  caret, and one ring is enough. Because the ring is appended last in `render`
+  it sits above overlay content.
+- **Caret vs. keyboard focus stay in sync**: `setFocusIndex`/`resolveFocus` call
+  `setFocus` when the focused item is a text field and `clearFocus` otherwise, so
+  Tab into a field starts typing there and Tab out gives the caret back. A
+  focused field uses Tab for indentation (as before) and only `Tab` outside a
+  field traverses.
+- **a11y**: `A11yNode.focused` is filled by `resolveFocus`, matching this
+  frame's focused item by rect. That is what makes the parallel tree — otherwise
+  passive — carry focus state for a platform bridge.
+- **app.zig wiring** (build-verified): the key-down handler routes Tab (when the
+  focused field is not a multi-line editor), arrows, Enter/Space and Escape
+  through `navigate`/`activateFocused`/`escapeFocus`.
+- Deliberate non-goals: focus is not *trapped* inside a modal (the ring order
+  reaches overlay controls after the base UI), there is no scroll-into-view for
+  an off-screen focused item, and rows register with an empty label unless the
+  caller adds `.accessibilityLabel`.
+
 ### Materials / blur — `blur_rect` + box blur
 `DrawCommand.blur_rect{rect, radius, sigma, tint}` (`canvas.zig`) is implemented in
 `raster.zig` as a separable box blur that reads from a **scratch snapshot** of the

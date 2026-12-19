@@ -2216,9 +2216,44 @@ fn handleEvent(ev: *c.SDL_Event, running: *bool, hits: []const zigui.HitRegion, 
                     c.SDLK_END => f.end(shift),
                     // Multi-line editors insert a newline; single-line fields submit.
                     c.SDLK_RETURN, c.SDLK_KP_ENTER => if (f.multiline) f.insert("\n") catch {} else zigui.submitFocused(),
-                    // Tab indents a multi-line editor (no focus traversal here).
-                    c.SDLK_TAB => if (f.multiline) f.insert("    ") catch {},
-                    c.SDLK_ESCAPE => zigui.clearFocus(),
+                    // Tab indents a multi-line editor; everywhere else it moves
+                    // keyboard focus on to the next control.
+                    c.SDLK_TAB => if (f.multiline) {
+                        f.insert("    ") catch {};
+                    } else {
+                        _ = zigui.navigate(if (shift) .prev else .next);
+                    },
+                    c.SDLK_ESCAPE => {
+                        _ = zigui.escapeFocus();
+                    },
+                    else => {},
+                }
+            } else {
+                // Nothing is typing, so the keyboard navigates: Tab/arrows move
+                // focus, Enter/Space activate, Escape clears (or closes an overlay).
+                const shift = (ev.key.mod & c.SDL_KMOD_SHIFT) != 0;
+                switch (ev.key.key) {
+                    c.SDLK_TAB => {
+                        _ = zigui.navigate(if (shift) .prev else .next);
+                    },
+                    c.SDLK_DOWN => {
+                        _ = zigui.navigate(.down);
+                    },
+                    c.SDLK_UP => {
+                        _ = zigui.navigate(.up);
+                    },
+                    c.SDLK_RIGHT => {
+                        _ = zigui.navigate(.right);
+                    },
+                    c.SDLK_LEFT => {
+                        _ = zigui.navigate(.left);
+                    },
+                    c.SDLK_RETURN, c.SDLK_KP_ENTER, c.SDLK_SPACE => {
+                        _ = zigui.activateFocused();
+                    },
+                    c.SDLK_ESCAPE => {
+                        _ = zigui.escapeFocus();
+                    },
                     else => {},
                 }
             }

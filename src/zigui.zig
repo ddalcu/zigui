@@ -131,6 +131,17 @@ pub const setFocus = view.setFocus;
 pub const clearFocus = view.clearFocus;
 pub const submitFocused = view.submitFocused;
 
+// Keyboard access: focus traversal, groups and the focus-visible ring.
+pub const FocusMode = view.FocusMode;
+pub const FocusItem = view.FocusItem;
+pub const NavKey = view.NavKey;
+pub const navigate = view.navigate;
+pub const activateFocused = view.activateFocused;
+pub const escapeFocus = view.escapeFocus;
+pub const focusItems = view.focusItems;
+pub const focusIndex = view.focusIndex;
+pub const focusMode = view.focusMode;
+
 // Text-field context menu (right-click Cut/Copy/Paste/Select All).
 pub const ClipboardOps = view.ClipboardOps;
 pub const setClipboardOps = view.setClipboardOps;

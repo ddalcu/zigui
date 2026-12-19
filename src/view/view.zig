@@ -271,6 +271,14 @@ pub const Modifiers = struct {
     a11y_label: ?[]const u8 = null,
     /// Hides this view (and its subtree) from the accessibility tree.
     a11y_hidden: bool = false,
+    /// Marks a subtree whose focusable children form one keyboard focus group:
+    /// the arrow keys move between them (and wrap inside the group) instead of
+    /// leaving it. See `focusGroup`.
+    focus_group: bool = false,
+    /// An explicit keyboard-focus identity for this view (see `focusId`). Only
+    /// needed when the derived identity (the control's `State`/`TextFieldState`
+    /// pointer, or a button's callback plus its ordinal) would collide.
+    focus_id: ?i64 = null,
     /// Draw the theme's freestanding Liquid Glass surface behind this view
     /// (SwiftUI's `.glassEffect()`): a capsule by default, or the view's
     /// `corner_radius` when one is set. See `Painter.glassSurface`.
@@ -774,6 +782,25 @@ pub const View = struct {
     pub fn accessibilityHidden(self: View, hidden: bool) View {
         var v = self;
         v.mods.a11y_hidden = hidden;
+        return v;
+    }
+    /// Make this subtree one keyboard focus group: the arrow keys move between
+    /// the focusable views inside it (wrapping at the group's ends) instead of
+    /// traversing out of it. `RadioGroup`, `Sidebar`, `List` and the lazy grids
+    /// already do this; wrap custom row groups the same way. `Tab` still leaves.
+    pub fn focusGroup(self: View) View {
+        var v = self;
+        v.mods.focus_group = true;
+        return v;
+    }
+    /// Give this view an explicit keyboard-focus identity. Focus is otherwise
+    /// keyed on the state pointer behind a control (or a button's callback plus
+    /// its ordinal), which is stable across rebuilds; use this when two
+    /// siblings would derive the same key — e.g. two buttons built from the same
+    /// callback function.
+    pub fn focusId(self: View, id: i64) View {
+        var v = self;
+        v.mods.focus_id = id;
         return v;
     }
     /// Stack spacing setter (no-op on non-stacks).
@@ -1350,6 +1377,9 @@ pub const A11yNode = struct {
     role: A11yRole,
     label: []const u8 = "",
     value: []const u8 = "",
+    /// True when this node's control holds keyboard/caret focus. Filled in at
+    /// the end of `render`, once the frame's focus ring is known.
+    focused: bool = false,
 };
 
 /// A request, collected during painting, to draw an overlay on top of the whole
@@ -1409,6 +1439,12 @@ pub const Context = struct {
     font_mono: bool = false,
     /// The cursor is inside the nearest enclosing `hoverScope`.
     in_hover_scope: bool = false,
+    /// The enclosing `.focusGroup()` id (0 = none). Focusable controls paint
+    /// themselves into the group so arrow keys can move between them.
+    focus_group: u32 = 0,
+    /// This subtree is hidden from the accessibility tree, so it is not
+    /// keyboard reachable either.
+    focus_hidden: bool = false,
 
     pub fn init(theme: Theme, cache: *atlas.GlyphCache, arena_alloc: Allocator, hits: *std.ArrayList(HitRegion)) Context {
         return .{
@@ -1803,6 +1839,11 @@ pub fn render(ctx: *const Context, v: View, rect: Rect, canvas: *Canvas) !void {
     // Memoize layout measurement for this frame (see `engine.beginMeasureCache`).
     const owns_cache = engine.beginMeasureCache();
     defer if (owns_cache) engine.endMeasureCache();
+    // Start a keyboard-focus frame: the ring is rebuilt in paint order, and the
+    // dismiss bindings Escape may close are re-collected by the drain below.
+    g_focus_items = .empty;
+    g_overlay_dismiss = .empty;
+    g_group_seq = 0;
     try renderInto(ctx, v, rect, canvas);
     if (ctx.overlays) |overlays| {
         // Index-based loop: overlay content rendered below may enqueue *more*
@@ -1811,11 +1852,16 @@ pub fn render(ctx: *const Context, v: View, rect: Rect, canvas: *Canvas) !void {
         var i: usize = 0;
         while (i < overlays.items.len) : (i += 1) {
             const req = overlays.items[i]; // copy: drawing may reallocate the list
+            if (req.dismiss) |d| try g_overlay_dismiss.append(ctx.arena, d);
             try drawOverlay(ctx, req, rect, canvas);
         }
     }
     // The text-field context menu sits above everything, including app overlays.
     try drawContextMenu(ctx, rect, canvas);
+    // Re-anchor focus on what this frame actually painted (marking the a11y node
+    // it lands on), then draw the ring above everything else.
+    resolveFocus(ctx);
+    try paintFocusRing(ctx, canvas);
 }
 
 /// Render `v` for a HiDPI display: lay out and paint in logical *points* (so all
@@ -2030,8 +2076,14 @@ fn paint(ctx: *const Context, v: View, lr: engine.LayoutResult, canvas: *Canvas)
     applyFontMods(&child_ctx, v);
     // An accessibility-hidden view drops itself and its whole subtree from the
     // a11y tree by clearing the sink for this branch.
-    if (v.mods.a11y_hidden) child_ctx.a11y = null;
+    if (v.mods.a11y_hidden) {
+        child_ctx.a11y = null;
+        child_ctx.focus_hidden = true; // not reachable by keyboard either
+    }
     if (v.mods.hover_scope) child_ctx.in_hover_scope = if (ctx.hover_point) |hp| outer.contains(hp) else false;
+    // A `.focusGroup()` subtree carries one group id, so the arrow keys move
+    // between its focusable descendants (and wrap inside it).
+    if (v.mods.focus_group) child_ctx.focus_group = nextGroupId();
 
     const op = child_ctx.opacity;
 
@@ -2075,6 +2127,9 @@ fn paint(ctx: *const Context, v: View, lr: engine.LayoutResult, canvas: *Canvas)
     }
     if (v.mods.on_tap) |cb| {
         try ctx.hit_regions.append(ctx.arena, .{ .rect = outer, .action = .{ .callback = cb }, .disabled = child_ctx.disabled });
+        // A tappable view (a list/sidebar row, a radio option, a menu row) is a
+        // focusable control too, even though it is not a `Button` primitive.
+        try registerFocus(&child_ctx, v, outer, .button, "", .{ .callback = cb });
     }
     if (v.mods.on_drag) |dcb| {
         try ctx.hit_regions.append(ctx.arena, .{ .rect = outer, .action = .{ .drag = dcb }, .disabled = child_ctx.disabled });
@@ -2145,17 +2200,24 @@ fn paintContent(ctx: *const Context, v: View, clr: engine.LayoutResult, canvas: 
         .button => |b| {
             try paintButton(ctx, b, rect, canvas);
             try emitA11y(ctx, v, rect, .button, b.label, "");
+            try registerFocus(ctx, v, rect, .button, b.label, .{ .callback = b.action });
         },
         .toggle => |t| {
             try paintToggle(ctx, t, rect, canvas);
             try emitA11y(ctx, v, rect, .switch_, t.label, if (t.value.get()) "on" else "off");
+            try registerFocus(ctx, v, rect, .switch_, t.label, .{ .toggle = t.value });
         },
         .slider => |s| {
             try paintSlider(ctx, s, rect, canvas);
             const val = std.fmt.allocPrint(ctx.arena, "{d:.2}", .{s.value.get()}) catch "";
             try emitA11y(ctx, v, rect, .slider, "", val);
+            try registerFocus(ctx, v, rect, .slider, "", .{ .slider = .{ .binding = s.value, .min = s.min, .max = s.max, .track = sliderTrackRect(rect) } });
         },
-        .stepper => |s| try paintStepper(ctx, s, rect, canvas),
+        .stepper => |s| {
+            try paintStepper(ctx, s, rect, canvas);
+            // One focusable for the whole stepper; the arrow keys step it.
+            try registerFocus(ctx, v, rect, .slider, s.label, .{ .step = .{ .binding = s.value, .delta = s.step, .min = s.min, .max = s.max } });
+        },
         .progress => |pr| try paintProgress(ctx, pr, rect, canvas),
         .image => |im| {
             const r = if (v.mods.scaled_to_fit) aspectFitRect(rect, im.image.width, im.image.height) else rect;
@@ -2169,6 +2231,7 @@ fn paintContent(ctx: *const Context, v: View, clr: engine.LayoutResult, canvas: 
         .icon_button => |ib| {
             try paintIconButton(ctx, ib, rect, canvas);
             try emitA11y(ctx, v, rect, .button, "", "");
+            try registerFocus(ctx, v, rect, .button, "", .{ .callback = ib.action });
         },
         .label => |l| {
             try paintLabel(ctx, l, v, rect, canvas);
@@ -2180,11 +2243,13 @@ fn paintContent(ctx: *const Context, v: View, clr: engine.LayoutResult, canvas: 
             try paintTextField(ctx, v, tf, rect, canvas);
             const val = ctx.arena.dupe(u8, tf.state.text()) catch "";
             try emitA11y(ctx, v, rect, .text_field, tf.placeholder, val);
+            try registerFocus(ctx, v, rect, .text_field, tf.placeholder, .{ .focus = tf.state });
         },
         .text_editor => |ed| {
             try paintTextEditor(ctx, v, ed, rect, canvas);
             const val = ctx.arena.dupe(u8, ed.state.text()) catch "";
             try emitA11y(ctx, v, rect, .text_field, "", val);
+            try registerFocus(ctx, v, rect, .text_field, "", .{ .focus = ed.state });
         },
         .picker => |pk| try paintPicker(ctx, pk, rect, canvas),
         .stack => |s| {
@@ -2362,9 +2427,16 @@ fn paintToggle(ctx: *const Context, t: ToggleData, rect: Rect, canvas: *Canvas) 
     try ctx.hit_regions.append(ctx.arena, .{ .rect = rect, .action = .{ .toggle = t.value }, .disabled = ctx.disabled });
 }
 
+/// The slider's groove within its control frame (shared with the focus item, so
+/// keyboard activation would target the same track a click does).
+fn sliderTrackRect(rect: Rect) Rect {
+    const r = slider_knob_r;
+    return .{ .x = rect.x + r, .y = rect.midY() - slider_track_h / 2, .width = rect.width - 2 * r, .height = slider_track_h };
+}
+
 fn paintSlider(ctx: *const Context, s: SliderData, rect: Rect, canvas: *Canvas) !void {
     const r = slider_knob_r;
-    const track = Rect{ .x = rect.x + r, .y = rect.midY() - slider_track_h / 2, .width = rect.width - 2 * r, .height = slider_track_h };
+    const track = sliderTrackRect(rect);
     const denom = if (s.max - s.min == 0) 1 else s.max - s.min;
     const frac = std.math.clamp((s.value.get() - s.min) / denom, 0, 1);
     // The view layer owns the geometry (track + knob square); the theme draws
@@ -2795,6 +2867,8 @@ fn paintPicker(ctx: *const Context, pk: PickerData, rect: Rect, canvas: *Canvas)
     const px = ctx.theme.typography.body.size;
     const lh = shape.lineHeight(ctx.cache.face, px);
     const selected = pk.selection.get();
+    // The segments are one focus group: the arrow keys move between them.
+    const group = nextGroupId();
     for (pk.options, 0..) |opt, i| {
         const seg = Rect{ .x = rect.x + @as(f32, @floatFromInt(i)) * seg_w, .y = rect.y, .width = seg_w, .height = rect.height };
         const is_sel = @as(i64, @intCast(i)) == selected;
@@ -2815,7 +2889,16 @@ fn paintPicker(ctx: *const Context, pk: PickerData, rect: Rect, canvas: *Canvas)
             .action = .{ .select = .{ .binding = pk.selection, .value = @intCast(i) } },
             .disabled = ctx.disabled,
         });
+        try registerFocusSegment(ctx, seg, opt, .{ .select = .{ .binding = pk.selection, .value = @intCast(i) } }, group);
     }
+}
+
+/// Register one segment of a segmented control; the segments share a group so
+/// the arrow keys stay inside the control.
+fn registerFocusSegment(ctx: *const Context, rect: Rect, label: []const u8, act: HitAction, group: u32) Allocator.Error!void {
+    var seg_ctx = ctx.*;
+    seg_ctx.focus_group = group;
+    try registerFocus(&seg_ctx, .{ .kind = .{ .empty = {} } }, rect, .button, label, act);
 }
 
 fn paintScroll(ctx: *const Context, sd: ScrollData, rect: Rect, canvas: *Canvas) Allocator.Error!void {
@@ -3026,6 +3109,19 @@ pub fn dispatchDrag(regions: []const HitRegion, p: Point) void {
 pub fn dispatchTap(regions: []const HitRegion, p: Point) bool {
     g_press = p;
     g_sel = null; // a press elsewhere clears it; a press on selectable text starts anew
+    // A click is pointer-driven focus: no ring, but the focused control follows
+    // the pointer so Tab continues from where the user clicked.
+    g_focus_mode = .pointer;
+    g_focus_index = null;
+    var fi = g_focus_items.items.len;
+    while (fi > 0) {
+        fi -= 1;
+        if (g_focus_items.items[fi].rect.contains(p)) {
+            g_focus_index = fi;
+            g_focus_key = g_focus_items.items[fi].key;
+            break;
+        }
+    }
     var i = regions.len;
     while (i > 0) {
         i -= 1;
@@ -3376,6 +3472,299 @@ pub fn setFocus(fs: *TextFieldState) void {
 pub fn clearFocus() void {
     if (g_focused) |prev| prev.focused = false;
     g_focused = null;
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard focus: traversal order, groups and the focus-visible ring.
+//
+// `focusedField`/`setFocus` above are the *caret* focus typing is routed to.
+// Navigating the UI without a mouse needs something wider: an ordered model
+// over every focusable control. Controls register themselves while painting
+// (`registerFocus`), so the ring is in build order for free — the same trick
+// the hit-region list uses. `render` rebuilds it each frame and re-anchors the
+// focus below onto it.
+//
+// Focus is stored as a `u64` key derived from the control's action payload (the
+// `State`/`TextFieldState` pointer behind it, or for stateless buttons the
+// callback plus its ordinal among look-alikes), so it survives a rebuilt view
+// tree. `.focusId(n)` overrides it when two controls would derive one key.
+// ---------------------------------------------------------------------------
+
+/// How focus last moved. The focus ring is only drawn for `.keyboard`, so a
+/// pointer user never sees it after clicking a control.
+pub const FocusMode = enum { none, keyboard, pointer };
+
+/// One focusable control, collected during paint (in build order).
+pub const FocusItem = struct {
+    rect: Rect,
+    role: A11yRole,
+    label: []const u8,
+    /// What Enter/Space does to the control. Text fields carry `.focus` and
+    /// take typing focus instead of being "activated".
+    action: HitAction,
+    /// Stable identity, see `focusKeyFor`.
+    key: u64,
+    /// Enclosing `.focusGroup()` id (0 = standalone).
+    group: u32 = 0,
+    /// Corner radius the focus ring hugs.
+    radius: f32 = 0,
+};
+
+/// A keyboard-navigation intent, mapped from SDL keys by the app.
+pub const NavKey = enum { next, prev, up, down, left, right, activate, escape };
+
+threadlocal var g_focus_items: std.ArrayList(FocusItem) = .empty;
+threadlocal var g_focus_key: u64 = 0;
+threadlocal var g_focus_index: ?usize = null;
+threadlocal var g_focus_mode: FocusMode = .none;
+threadlocal var g_group_seq: u32 = 0;
+/// The dismiss bindings of the overlays drawn last frame, bottom-to-top, so
+/// Escape can close the top-most one (see `escapeFocus`).
+threadlocal var g_overlay_dismiss: std.ArrayList(Binding(bool)) = .empty;
+
+/// The focusable controls collected by the last `render`, in build order.
+pub fn focusItems() []const FocusItem {
+    return g_focus_items.items;
+}
+
+/// Index into `focusItems()` of the focused control, or null.
+pub fn focusIndex() ?usize {
+    return g_focus_index;
+}
+
+/// How focus last moved — `.keyboard` is when the ring is visible.
+pub fn focusMode() FocusMode {
+    return g_focus_mode;
+}
+
+fn nextGroupId() u32 {
+    g_group_seq += 1;
+    return g_group_seq;
+}
+
+fn mixKey(tag: u64, v: u64) u64 {
+    const k = tag *% 0xC2B2AE3D27D4EB4F ^ v *% 0x9E3779B97F4A7C15;
+    return if (k == 0) 1 else k;
+}
+
+/// The number of already-registered controls that share `func` — this frame's
+/// ordinal for a stateless button, which keeps its key stable across rebuilds.
+fn callbackOrdinal(func: usize) u64 {
+    var n: u64 = 0;
+    for (g_focus_items.items) |it| {
+        switch (it.action) {
+            .callback => |cb| if (@intFromPtr(cb.func) == func) {
+                n += 1;
+            },
+            else => {},
+        }
+    }
+    return n;
+}
+
+/// Derive a control's focus key from what it acts on. `explicit` (from
+/// `.focusId`) wins outright.
+fn focusKeyFor(act: HitAction, explicit: ?i64) u64 {
+    if (explicit) |id| return mixKey(0x11, @bitCast(id));
+    return switch (act) {
+        .focus => |fs| mixKey(1, @intFromPtr(fs)),
+        .text_click => |tc| mixKey(2, @intFromPtr(tc.state)),
+        .toggle => |b| mixKey(3, @intFromPtr(b.ctx)),
+        .slider => |s| mixKey(4, @intFromPtr(s.binding.ctx)),
+        .step => |s| mixKey(5, @intFromPtr(s.binding.ctx)),
+        .select => |s| mixKey(6, @intFromPtr(s.binding.ctx) +% @as(u64, @bitCast(s.value))),
+        .callback => |cb| mixKey(7, @intFromPtr(cb.func) +% callbackOrdinal(@intFromPtr(cb.func))),
+        else => 0,
+    };
+}
+
+/// Collect a control for keyboard traversal. Disabled controls are not
+/// registered at all, and hidden ones never paint, so both drop out of the
+/// order — the same way they drop out of hit testing.
+fn registerFocus(ctx: *const Context, v: View, rect: Rect, role: A11yRole, label: []const u8, act: HitAction) Allocator.Error!void {
+    if (ctx.disabled or ctx.focus_hidden) return;
+    const key = focusKeyFor(act, v.mods.focus_id);
+    if (key == 0) return;
+    const radius = if (v.mods.corner_radius > 0)
+        ctx.theme.metrics.radius(v.mods.corner_radius)
+    else
+        @min(ctx.theme.metrics.control_corner_radius, rect.height / 2);
+    try g_focus_items.append(ctx.arena, .{
+        .rect = rect,
+        .role = role,
+        .label = v.mods.a11y_label orelse label,
+        .action = act,
+        .key = key,
+        .group = ctx.focus_group,
+        .radius = radius,
+    });
+}
+
+/// Handle one keyboard-navigation key. Returns true when it was consumed (the
+/// app should not also treat it as editing input). Call it after your own key
+/// handler has had first refusal, and outside a text field for `Tab`.
+pub fn navigate(key: NavKey) bool {
+    return switch (key) {
+        .next => focusStep(1),
+        .prev => focusStep(-1),
+        .right, .down => focusArrow(1),
+        .left, .up => focusArrow(-1),
+        .activate => activateFocused(),
+        .escape => escapeFocus(),
+    };
+}
+
+/// Moving to the next control with Tab/Shift-Tab: wraps at the ends.
+fn focusStep(dir: i8) bool {
+    const n = g_focus_items.items.len;
+    if (n == 0) return false;
+    const cur: i64 = if (g_focus_index) |i| @intCast(i) else if (dir > 0) -1 else 0;
+    const next: usize = @intCast(@mod(cur + dir, @as(i64, @intCast(n))));
+    setFocusIndex(next);
+    return true;
+}
+
+/// Arrow-key movement: adjusts a focused slider/stepper in place, otherwise
+/// hops within the focused control's focus group (falling back to plain
+/// traversal when it is not in one).
+fn focusArrow(dir: i8) bool {
+    const idx = g_focus_index orelse return focusStep(dir);
+    const it = g_focus_items.items[idx];
+    const d: f32 = @floatFromInt(dir);
+    switch (it.action) {
+        .slider => |s| {
+            const span = s.max - s.min;
+            s.binding.set(std.math.clamp(s.binding.get() + d * (span / 20), s.min, s.max));
+            g_focus_mode = .keyboard;
+            return true;
+        },
+        .step => |s| {
+            // Down/left step the value down, matching the chevron the user sees.
+            const delta: i64 = if (dir > 0) -s.delta else s.delta;
+            s.binding.set(std.math.clamp(s.binding.get() + delta, s.min, s.max));
+            g_focus_mode = .keyboard;
+            return true;
+        },
+        else => {},
+    }
+    if (it.group != 0) return focusInGroup(it.group, dir);
+    return focusStep(dir);
+}
+
+/// Next focusable in the same group, wrapping inside the group only.
+fn focusInGroup(group: u32, dir: i8) bool {
+    const items = g_focus_items.items;
+    const n = items.len;
+    const start = g_focus_index orelse 0;
+    var step: usize = 1;
+    while (step < n) : (step += 1) {
+        const cand = if (dir > 0) (start + step) % n else (start + n - step) % n;
+        if (items[cand].group == group) {
+            setFocusIndex(cand);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn setFocusIndex(i: usize) void {
+    const it = g_focus_items.items[i];
+    g_focus_index = i;
+    g_focus_key = it.key;
+    g_focus_mode = .keyboard;
+    // A text field takes typing focus while it holds keyboard focus; anything
+    // else gives the caret back so typing cannot land in a field behind it.
+    switch (it.action) {
+        .focus => |fs| setFocus(fs),
+        .text_click => |tc| setFocus(tc.state),
+        else => clearFocus(),
+    }
+}
+
+/// Activate the focused control the way Enter/Space would on a click. Returns
+/// true when the key was consumed: buttons fire, toggles flip, segments and
+/// rows select, a text field submits. Sliders/steppers are left to the arrow
+/// keys (a synthetic click would jump their value), so they consume nothing.
+pub fn activateFocused() bool {
+    const idx = g_focus_index orelse return false;
+    const it = g_focus_items.items[idx];
+    switch (it.action) {
+        .focus, .text_click => {
+            submitFocused();
+            return true;
+        },
+        .slider, .step, .drag, .secondary, .text_select => return false,
+        else => {},
+    }
+    performAction(it.action, .{ .x = it.rect.midX(), .y = it.rect.midY() });
+    g_focus_mode = .keyboard;
+    return true;
+}
+
+/// Escape: drop keyboard/caret focus, else dismiss the top-most overlay through
+/// the same `dismiss` binding its scrim taps use. Returns true if it acted.
+pub fn escapeFocus() bool {
+    if (g_focus_index != null or g_focused != null) {
+        g_focus_key = 0;
+        g_focus_index = null;
+        g_focus_mode = .none;
+        clearFocus();
+        return true;
+    }
+    if (g_overlay_dismiss.items.len > 0) {
+        const top = g_overlay_dismiss.items[g_overlay_dismiss.items.len - 1];
+        g_overlay_dismiss.items.len -= 1;
+        top.set(false);
+        return true;
+    }
+    return false;
+}
+
+/// Re-anchor focus onto the ring this frame painted, hand the caret to a
+/// focused text field, and mark that control's node in the a11y tree. Runs once
+/// at the end of `render`, when the whole frame (overlays included) is known.
+fn resolveFocus(ctx: *const Context) void {
+    g_focus_index = null;
+    if (g_focus_key != 0) {
+        for (g_focus_items.items, 0..) |it, i| {
+            if (it.key == g_focus_key) {
+                g_focus_index = i;
+                break;
+            }
+        }
+    }
+    const idx = g_focus_index orelse {
+        // The focused control is gone (it was removed or disabled).
+        g_focus_key = 0;
+        g_focus_mode = .none;
+        return;
+    };
+    const it = g_focus_items.items[idx];
+    switch (it.action) {
+        .focus => |fs| setFocus(fs),
+        .text_click => |tc| setFocus(tc.state),
+        else => clearFocus(),
+    }
+    if (ctx.a11y) |tree| {
+        for (tree.items) |*node| {
+            const r = node.rect;
+            if (r.x == it.rect.x and r.y == it.rect.y and r.width == it.rect.width and r.height == it.rect.height) node.focused = true;
+        }
+    }
+}
+
+/// Draw the focus-visible ring: keyboard-driven focus only. Text fields draw
+/// their own focused rim (`Painter.field`), so they are skipped here.
+fn paintFocusRing(ctx: *const Context, canvas: *Canvas) Allocator.Error!void {
+    if (g_focus_mode != .keyboard) return;
+    const idx = g_focus_index orelse return;
+    const it = g_focus_items.items[idx];
+    if (it.role == .text_field) return;
+    const s = ctx.surface(canvas);
+    if (ctx.theme.painter.focusRing) |ring| return ring(s, it.rect, it.radius);
+    // A theme without its own ring falls back to a two-point rim in the theme's
+    // selection color.
+    try s.stroke(it.rect, it.radius, 2, ctx.theme.colors.selection);
 }
 
 // ---------------------------------------------------------------------------
@@ -5459,6 +5848,420 @@ test "painter: every family paints all controls without error" {
         try p.progress(s, r, 0.5);
         try p.panel(s, r, 8, .modal);
         try p.panel(s, r, 8, .popover);
+        if (p.focusRing) |fr| try fr(s, r, 4);
         try testing.expect(canvas.commands.items.len > 0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard focus: traversal, groups, activation, the ring and the a11y mark.
+// ---------------------------------------------------------------------------
+
+/// Tests share the thread-local focus state, so each starts from a clean slate.
+fn resetFocus() void {
+    g_focus_key = 0;
+    g_focus_index = null;
+    g_focus_mode = .none;
+    g_focus_items = .empty;
+    g_overlay_dismiss = .empty;
+    clearFocus();
+}
+
+/// How many focus-ring rims the command list holds (the ring is a 2pt stroke in
+/// the theme's `selection` color, over the 0.25-alpha halo).
+fn countRingStrokes(cmds: []const @import("../render/canvas.zig").DrawCommand, selection: Color) usize {
+    var n: usize = 0;
+    for (cmds) |cmd| switch (cmd) {
+        .stroke_rrect => |stroke| if (stroke.width == 2 and stroke.color.approxEql(selection, 0.01)) {
+            n += 1;
+        },
+        else => {},
+    };
+    return n;
+}
+
+test "focus: Tab walks the focusables in build order and wraps" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var on = state.State(bool).init(testing.allocator, false);
+    defer on.deinit();
+    var vol = state.State(f32).init(testing.allocator, 0.5);
+    defer vol.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const tree = VStack(.{
+        Button("One", action(Counter.inc)),
+        Toggle("Two", on.binding()),
+        Slider(vol.binding(), 0, 1),
+        Button("Three", action(Counter.inc2)),
+    }).spacing(8);
+    const size = try measure(&c, tree, .unspecified);
+    try render(&c, tree, Rect.fromOriginSize(.{}, size), &canvas);
+
+    // Every control is focusable, in build order, before anything is focused.
+    try testing.expectEqual(@as(usize, 4), focusItems().len);
+    try testing.expectEqualStrings("One", focusItems()[0].label);
+    try testing.expectEqualStrings("Two", focusItems()[1].label);
+    try testing.expectEqualStrings("Three", focusItems()[3].label);
+    try testing.expect(focusIndex() == null);
+    try testing.expectEqual(FocusMode.none, focusMode());
+
+    // Tab enters at the first control, walks forward, and wraps at the end.
+    try testing.expect(navigate(.next));
+    try testing.expectEqual(FocusMode.keyboard, focusMode());
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 1), focusIndex().?);
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 2), focusIndex().?);
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 3), focusIndex().?);
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+    // Shift-Tab wraps backwards off the front.
+    _ = navigate(.prev);
+    try testing.expectEqual(@as(usize, 3), focusIndex().?);
+}
+
+test "focus: traversal skips disabled and hidden controls" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var on = state.State(bool).init(testing.allocator, true);
+    defer on.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const tree = VStack(.{
+        Button("Off", action(Counter.inc)).disabled(true),
+        // Revealed only while the pointer is inside its hover scope: not painted,
+        // so it cannot be reached by the keyboard either.
+        Button("Hidden", action(Counter.inc2)).revealOnHover(),
+        Toggle("Off toggle", on.binding()).disabled(true),
+        Button("Hidden a11y", action(Counter.inc)).accessibilityHidden(true),
+        Button("Real", action(Counter.inc2)),
+    }).spacing(8);
+    const size = try measure(&c, tree, .unspecified);
+    try render(&c, tree, Rect.fromOriginSize(.{}, size), &canvas);
+
+    try testing.expectEqual(@as(usize, 1), focusItems().len);
+    try testing.expectEqualStrings("Real", focusItems()[0].label);
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+    // One more Tab wraps back onto the only reachable control.
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+}
+
+test "focus: arrow keys move inside a focus group and wrap there" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var sel = state.State(i64).init(testing.allocator, 0);
+    defer sel.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const options = [_][]const u8{ "Alpha", "Beta", "Gamma" };
+    const tree = VStack(.{
+        Picker(sel.binding(), &options),
+        Button("After", action(Counter.inc)),
+    }).spacing(8);
+    const size = try measure(&c, tree, .unspecified);
+    try render(&c, tree, Rect.fromOriginSize(.{}, size), &canvas);
+
+    // A segmented control is one group of segments, then a standalone button.
+    try testing.expectEqual(@as(usize, 4), focusItems().len);
+    _ = navigate(.next);
+    try testing.expectEqualStrings("Alpha", focusItems()[focusIndex().?].label);
+    // Forward arrows walk the segments and wrap inside the group, never out.
+    _ = navigate(.right);
+    try testing.expectEqualStrings("Beta", focusItems()[focusIndex().?].label);
+    _ = navigate(.down);
+    try testing.expectEqualStrings("Gamma", focusItems()[focusIndex().?].label);
+    _ = navigate(.right);
+    try testing.expectEqualStrings("Alpha", focusItems()[focusIndex().?].label);
+    _ = navigate(.left);
+    try testing.expectEqualStrings("Gamma", focusItems()[focusIndex().?].label);
+    // Tab is not confined: it leaves the group for the next control.
+    _ = navigate(.next);
+    try testing.expectEqualStrings("After", focusItems()[focusIndex().?].label);
+}
+
+test "focus: the ring is drawn for keyboard focus, not after a pointer click" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const tree = Button("Ring me", action(Counter.inc));
+    const rect = Rect{ .x = 0, .y = 0, .width = 120, .height = 28 };
+    try render(&c, tree, rect, &canvas);
+    try testing.expectEqual(@as(usize, 0), countRingStrokes(canvas.commands.items, c.theme.colors.selection));
+
+    // Keyboard focus draws the ring on the next frame.
+    _ = navigate(.next);
+    canvas.clearCommands();
+    try render(&c, tree, rect, &canvas);
+    try testing.expectEqual(@as(usize, 1), countRingStrokes(canvas.commands.items, c.theme.colors.selection));
+
+    // A pointer click focuses the same control but must not show the ring.
+    env.hits.clearRetainingCapacity();
+    _ = dispatchTap(env.hits.items, .{ .x = 60, .y = 14 });
+    try testing.expectEqual(FocusMode.pointer, focusMode());
+    canvas.clearCommands();
+    try render(&c, tree, rect, &canvas);
+    try testing.expectEqual(@as(usize, 0), countRingStrokes(canvas.commands.items, c.theme.colors.selection));
+
+    // ...and Tab from there turns the ring back on.
+    _ = navigate(.next);
+    canvas.clearCommands();
+    try render(&c, tree, rect, &canvas);
+    try testing.expectEqual(@as(usize, 1), countRingStrokes(canvas.commands.items, c.theme.colors.selection));
+}
+
+test "focus: Enter/Space activate the focused button and toggle" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var on = state.State(bool).init(testing.allocator, false);
+    defer on.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    Counter.value = 0;
+    const tree = VStack(.{
+        Button("Press", action(Counter.inc)),
+        Toggle("Switch", on.binding()),
+    }).spacing(8);
+    const size = try measure(&c, tree, .unspecified);
+    try render(&c, tree, Rect.fromOriginSize(.{}, size), &canvas);
+
+    _ = navigate(.next);
+    try testing.expect(activateFocused());
+    try testing.expectEqual(@as(u32, 1), Counter.value);
+
+    _ = navigate(.next);
+    try testing.expect(activateFocused());
+    try testing.expect(on.get());
+    // The ring wraps back onto the button.
+    _ = navigate(.next);
+    try testing.expectEqualStrings("Press", focusItems()[focusIndex().?].label);
+}
+
+test "focus: arrow keys adjust a focused slider and stepper" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var vol = state.State(f32).init(testing.allocator, 0.5);
+    defer vol.deinit();
+    var count = state.State(i64).init(testing.allocator, 5);
+    defer count.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const tree = VStack(.{
+        Slider(vol.binding(), 0, 1),
+        Stepper("Count", count.binding(), 0, 10, 1),
+    }).spacing(8);
+    const size = try measure(&c, tree, .unspecified);
+    try render(&c, tree, Rect.fromOriginSize(.{}, size), &canvas);
+
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+    try testing.expect(activateFocused() == false); // Space would jump the value
+    _ = navigate(.right);
+    try testing.expect(vol.get() > 0.5);
+    _ = navigate(.left);
+    _ = navigate(.left);
+    try testing.expect(vol.get() < 0.5);
+
+    _ = navigate(.next);
+    try testing.expectEqualStrings("Count", focusItems()[focusIndex().?].label);
+    _ = navigate(.down);
+    try testing.expectEqual(@as(i64, 4), count.get());
+    _ = navigate(.up);
+    _ = navigate(.up);
+    try testing.expectEqual(@as(i64, 6), count.get());
+}
+
+test "focus: Escape clears focus, then dismisses the top-most overlay" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var overlays: std.ArrayList(OverlayReq) = .empty;
+    c.overlays = &overlays;
+    var presented = state.State(bool).init(testing.allocator, true);
+    defer presented.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const tree = Button("Behind", action(Counter.inc)).sheet(presented.binding(), Text("Sheeted"));
+    const rect = Rect{ .x = 0, .y = 0, .width = 400, .height = 300 };
+    try render(&c, tree, rect, &canvas);
+    try testing.expectEqual(@as(usize, 1), g_overlay_dismiss.items.len);
+
+    // With focus, Escape drops focus and leaves the overlay up.
+    _ = navigate(.next);
+    try testing.expect(escapeFocus());
+    try testing.expect(focusIndex() == null);
+    try testing.expectEqual(FocusMode.none, focusMode());
+    try testing.expect(presented.get());
+
+    // With no focus left, Escape closes the overlay through its dismiss binding.
+    try testing.expect(escapeFocus());
+    try testing.expect(!presented.get());
+    try testing.expect(!escapeFocus()); // nothing left to do
+}
+
+test "focus: a focused text field takes typing and gives it back on Tab" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var tf = TextFieldState.init(testing.allocator);
+    defer tf.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const tree = VStack(.{
+        Button("Before", action(Counter.inc)),
+        TextField("type…", &tf),
+        Button("After", action(Counter.inc2)),
+    }).spacing(8);
+    const size = try measure(&c, tree, .unspecified);
+    const rect = Rect.fromOriginSize(.{}, size);
+    try render(&c, tree, rect, &canvas);
+
+    _ = navigate(.next);
+    _ = navigate(.next); // the field
+    try testing.expectEqualStrings("type…", focusItems()[focusIndex().?].label);
+    try testing.expect(focusedField() == &tf);
+    try testing.expect(tf.focused);
+
+    // Typing (what the app routes from SDL_TEXT_INPUT) lands in the field.
+    try tf.insert("hi");
+    try render(&c, tree, rect, &canvas);
+    try testing.expectEqualStrings("hi", tf.text());
+    try testing.expect(focusedField() == &tf);
+
+    // Traversal gives typing focus back: the caret is dropped.
+    _ = navigate(.next);
+    try testing.expectEqualStrings("After", focusItems()[focusIndex().?].label);
+    try testing.expect(focusedField() == null);
+    try testing.expect(!tf.focused);
+}
+
+test "focus: tappable rows are focusable, arrow-navigable and activatable" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var sel = state.State(i64).init(testing.allocator, 0);
+    defer sel.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    // A source list: three rows, each a tappable HStack (not a Button primitive).
+    const items = [_]SidebarItem{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" } };
+    const tree = Sidebar(&items, sel.binding());
+    const size = try measure(&c, tree, .{ .width = 200, .height = null });
+    const rect = Rect.fromOriginSize(.{}, size);
+    try render(&c, tree, rect, &canvas);
+
+    try testing.expectEqual(@as(usize, 3), focusItems().len);
+    _ = navigate(.next);
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+    // The sidebar is one focus group, so the arrows walk rows without leaving.
+    _ = navigate(.down);
+    try testing.expectEqual(@as(usize, 1), focusIndex().?);
+    try testing.expect(activateFocused());
+    try testing.expectEqual(@as(i64, 1), sel.get());
+    _ = navigate(.down);
+    _ = navigate(.down);
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+}
+
+test "focus: focus is keyed, so it survives a rebuild" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const rect = Rect{ .x = 0, .y = 0, .width = 200, .height = 120 };
+
+    const both = VStack(.{
+        Button("First", action(Counter.inc)),
+        Button("Second", action(Counter.inc2)),
+    }).spacing(8);
+    try render(&c, both, rect, &canvas);
+    _ = navigate(.next);
+    _ = navigate(.next);
+    try testing.expectEqualStrings("Second", focusItems()[focusIndex().?].label);
+
+    // Rebuilding the same tree keeps focus on the same control.
+    env.hits.clearRetainingCapacity();
+    try render(&c, both, rect, &canvas);
+    try testing.expectEqualStrings("Second", focusItems()[focusIndex().?].label);
+
+    // Dropping the sibling does not move focus to whatever now sits at the old
+    // index — the focused control keeps its place.
+    env.hits.clearRetainingCapacity();
+    const only_second = Button("Second", action(Counter.inc2));
+    try render(&c, only_second, rect, &canvas);
+    try testing.expectEqual(@as(usize, 1), focusItems().len);
+    try testing.expectEqual(@as(usize, 0), focusIndex().?);
+}
+
+test "a11y: the a11y tree marks the focused control" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    resetFocus();
+    var tree_nodes: std.ArrayList(A11yNode) = .empty;
+    c.a11y = &tree_nodes;
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const view_tree = VStack(.{
+        Button("First", action(Counter.inc)),
+        Button("Second", action(Counter.inc2)),
+    }).spacing(8);
+    const size = try measure(&c, view_tree, .unspecified);
+    const rect = Rect.fromOriginSize(.{}, size);
+
+    try render(&c, view_tree, rect, &canvas);
+    for (tree_nodes.items) |n| try testing.expect(!n.focused);
+
+    _ = navigate(.next);
+    _ = navigate(.next); // the second button
+    tree_nodes.clearRetainingCapacity();
+    try render(&c, view_tree, rect, &canvas);
+    var focused_label: []const u8 = "";
+    for (tree_nodes.items) |n| {
+        if (n.focused) focused_label = n.label;
+    }
+    try testing.expectEqualStrings("Second", focused_label);
 }

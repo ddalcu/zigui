@@ -65,6 +65,15 @@ click-positionable caret, selection (mouse drag or Shift+arrows / Select-All),
 tab stops, and wheel + caret-follow scrolling. See the [`edit`](examples/edit)
 example.
 
+Every control is reachable without a mouse: `Tab`/`Shift-Tab` walk the buttons,
+toggles, sliders, pickers, tappable rows and text fields in build order, the
+arrow keys move within a focus group (a segmented control, a radio group, a
+list or a grid), `Enter`/`Space` activate, and `Escape` clears focus or closes
+the top overlay. A focus ring appears for keyboard-driven focus only, and the
+accessibility tree marks the focused node. Wrap your own row groups in
+`.focusGroup()` to get arrow-key movement inside them; give siblings from the
+same callback a `.focusId(n)` when they would otherwise share an identity.
+
 Modifiers chain fluently: `.padding()` `.frame()` `.background()`
 `.foreground()` `.font()` `.cornerRadius()` `.border()` `.opacity()` `.onTap()`
 `.disabled()` `.frameMaxWidth()` …

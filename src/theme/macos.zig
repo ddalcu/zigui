@@ -263,10 +263,18 @@ fn glassSurface(s: Surface, rect: Rect, radius: f32) Err!void {
     try clearGlass(s, rect, radius, .{}, 1);
 }
 
+/// The keyboard focus ring: the same accent glow a focused text field gets
+/// (`field`), hugging the control from just outside its frame.
+fn focusRing(s: Surface, rect: Rect, radius: f32) Err!void {
+    try s.stroke(rect.insetBy(-1.5, -1.5), radius + 1.5, 3, s.palette.selection.withAlpha(0.25));
+    try s.stroke(rect, radius, 2, s.palette.selection);
+}
+
 pub const painter = theme.Painter{
     .button = button,
     .field = field,
     .glassSurface = glassSurface,
+    .focusRing = focusRing,
     .segmentedTrack = segmentedTrack,
     .segmentedSelection = segmentedSelection,
     .switchTrack = switchTrack,

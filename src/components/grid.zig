@@ -27,7 +27,8 @@ pub fn LazyVGrid(columns: usize, spc: f32, items: anytype, comptime mapFn: anyty
         }
         row_views[r] = view.makeStackFromSlice(.horizontal, spc, .center, cells);
     }
-    return view.makeStackFromSlice(.vertical, spc, .center, row_views);
+    // The cells are one focus group: the arrow keys walk them in reading order.
+    return view.makeStackFromSlice(.vertical, spc, .center, row_views).focusGroup();
 }
 
 /// A grid that grows horizontally: the transpose of `LazyVGrid`. `items` fill
@@ -48,5 +49,6 @@ pub fn LazyHGrid(rows: usize, spc: f32, items: anytype, comptime mapFn: anytype)
         }
         col_views[col] = view.makeStackFromSlice(.vertical, spc, .center, cells);
     }
-    return view.makeStackFromSlice(.horizontal, spc, .center, col_views);
+    // The cells are one focus group (see `LazyVGrid`).
+    return view.makeStackFromSlice(.horizontal, spc, .center, col_views).focusGroup();
 }

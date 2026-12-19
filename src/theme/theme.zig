@@ -290,6 +290,11 @@ pub const Painter = struct {
     /// sidebars). Optional: themes without a glass identity fall back to a
     /// translucent `control_track` fill with a `control_border` ring.
     glassSurface: ?*const fn (s: Surface, rect: Rect, radius: f32) Allocator.Error!void = null,
+    /// Draw the keyboard focus ring around a focused control's frame (the view
+    /// layer only calls this for *keyboard* focus, never after a click, and
+    /// never for text fields, which draw their own focused rim). Optional:
+    /// themes without one get a plain 2pt `selection` rim.
+    focusRing: ?*const fn (s: Surface, rect: Rect, radius: f32) Allocator.Error!void = null,
 };
 
 // ---------------------------------------------------------------------------

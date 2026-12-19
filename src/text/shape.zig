@@ -1,11 +1,13 @@
 //! Text shaping & layout: turn a UTF-8 string into positioned glyphs, measure
-//! its width, and wrap it into lines. This is intentionally simple — left-to-
-//! right, one glyph per codepoint, no kerning or complex-script shaping (those
-//! are post-v1, see PRD §9). It is enough for crisp Latin UI text and is fully
-//! testable against the bundled font.
+//! its width, and wrap it into lines. This is intentionally simple — one glyph
+//! per codepoint, no kerning or complex-script shaping (those are post-v1, see
+//! PRD §9). It is enough for crisp UI text and is fully testable against the
+//! bundled font. `bidi` supplies paragraph direction and directional runs, so a
+//! Hebrew/Arabic run advances right-to-left while adjacent Latin stays LTR.
 
 const std = @import("std");
 const ttf = @import("ttf.zig");
+const bidi = @import("bidi.zig");
 const Allocator = std.mem.Allocator;
 
 pub const PositionedGlyph = struct {
@@ -59,6 +61,45 @@ pub fn layoutLine(allocator: Allocator, face: *const ttf.Font, text: []const u8,
         const adv = @as(f32, @floatFromInt(r.face.advanceWidth(r.glyph))) * scale;
         try out.append(allocator, .{ .glyph = r.glyph, .face = r.face, .x = pen, .advance = adv });
         pen += adv;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Lay out a single run whose glyphs advance in `dir`. An RTL run keeps its
+/// glyphs in logical order but places them right-to-left inside the run: the
+/// first logical glyph's box ends at the run's right edge, the last one starts
+/// at its left edge. Caller owns the returned slice.
+pub fn layoutLineDir(allocator: Allocator, face: *const ttf.Font, text: []const u8, pixel_size: f32, start_x: f32, dir: bidi.Direction) ![]PositionedGlyph {
+    const glyphs = try layoutLine(allocator, face, text, pixel_size, start_x);
+    if (dir == .rtl) {
+        var width: f32 = 0;
+        for (glyphs) |g| width += g.advance;
+        for (glyphs) |*g| g.x = start_x + width - (g.x - start_x) - g.advance;
+    }
+    return glyphs;
+}
+
+/// Lay out one paragraph: split it into directional runs (`bidi.runs`), order
+/// the runs visually for `base` (an RTL paragraph walks its runs right-to-left),
+/// and lay each run's glyphs out with its own direction. Glyphs are returned in
+/// visual order, so they can be drawn back to front without intersecting.
+/// Caller owns the returned slice.
+pub fn layoutParagraph(allocator: Allocator, face: *const ttf.Font, text: []const u8, pixel_size: f32, start_x: f32, base: bidi.Direction) ![]PositionedGlyph {
+    const parts = try bidi.runs(allocator, text, base);
+    defer allocator.free(parts);
+
+    var out: std.ArrayList(PositionedGlyph) = .empty;
+    errdefer out.deinit(allocator);
+    var cursor = start_x;
+    var k: usize = 0;
+    while (k < parts.len) : (k += 1) {
+        const run = parts[if (base == .rtl) parts.len - 1 - k else k];
+        const slice = text[run.start..run.end];
+        const width = measureLineWidth(face, slice, pixel_size);
+        const glyphs = try layoutLineDir(allocator, face, slice, pixel_size, cursor, run.dir);
+        defer allocator.free(glyphs);
+        try out.appendSlice(allocator, glyphs);
+        cursor += width;
     }
     return out.toOwnedSlice(allocator);
 }
@@ -234,6 +275,71 @@ test "shape: wrapText breaks an unbreakable over-long word mid-token" {
     const mixed = try wrapText(testing.allocator, &face, text, 16, max2);
     defer testing.allocator.free(mixed);
     for (mixed) |l| try testing.expect(l.width <= max2 + 0.01);
+}
+
+test "shape: an RTL run advances right-to-left inside its start edge" {
+    var face = try ttf.Font.parse(ttf.inter_ttf);
+    const px: f32 = 24;
+    const glyphs = try layoutLineDir(testing.allocator, &face, "שלום", px, 10, .rtl);
+    defer testing.allocator.free(glyphs);
+    try testing.expectEqual(@as(usize, 4), glyphs.len);
+    // First logical glyph is rightmost; the run's right edge is start + width.
+    const w = measureLineWidth(&face, "שלום", px);
+    try testing.expectApproxEqAbs(10 + w, glyphs[0].x + glyphs[0].advance, 0.01);
+    try testing.expectApproxEqAbs(10, glyphs[3].x, 0.01);
+    try testing.expect(glyphs[0].x > glyphs[1].x and glyphs[1].x > glyphs[2].x);
+}
+
+test "shape: mixed Latin/Hebrew/Arabic runs keep their x offsets" {
+    var face = try ttf.Font.parse(ttf.inter_ttf);
+    const px: f32 = 24;
+    const text = "abc שלום 123 مرحبا";
+    const glyphs = try layoutParagraph(testing.allocator, &face, text, px, 100, .ltr);
+    defer testing.allocator.free(glyphs);
+    // Glyph counts per run: "abc " 4, "שלום " 5, "123 " 4, "مرحبا" 5.
+    try testing.expectEqual(@as(usize, 18), glyphs.len);
+
+    const w1 = measureLineWidth(&face, "abc ", px);
+    const w2 = measureLineWidth(&face, "שלום ", px);
+    const w3 = measureLineWidth(&face, "123 ", px);
+    const w4 = measureLineWidth(&face, "مرحبا", px);
+
+    // The LTR prefix starts at the paragraph origin and advances left-to-right.
+    try testing.expectApproxEqAbs(@as(f32, 100), glyphs[0].x, 0.01);
+    try testing.expect(glyphs[0].x < glyphs[3].x);
+
+    // The RTL Hebrew run occupies [100+w1, 100+w1+w2): its first logical glyph
+    // ends at the run's right edge, its last starts at the left edge.
+    try testing.expectApproxEqAbs(100 + w1 + w2, glyphs[4].x + glyphs[4].advance, 0.05);
+    try testing.expectApproxEqAbs(100 + w1, glyphs[8].x, 0.05);
+    try testing.expect(glyphs[4].x > glyphs[8].x);
+
+    // Numerals form their own LTR run — a number is never reversed.
+    try testing.expectApproxEqAbs(100 + w1 + w2, glyphs[9].x, 0.05);
+    try testing.expect(glyphs[9].x < glyphs[12].x);
+
+    // The Arabic run is RTL like the Hebrew one.
+    const ar_left = 100 + w1 + w2 + w3;
+    try testing.expectApproxEqAbs(ar_left + w4, glyphs[13].x + glyphs[13].advance, 0.05);
+    try testing.expectApproxEqAbs(ar_left, glyphs[17].x, 0.05);
+}
+
+test "shape: an RTL paragraph orders its runs right-to-left" {
+    var face = try ttf.Font.parse(ttf.inter_ttf);
+    const px: f32 = 24;
+    const text = "שלום abc";
+    const glyphs = try layoutParagraph(testing.allocator, &face, text, px, 0, .rtl);
+    defer testing.allocator.free(glyphs);
+    try testing.expectEqual(@as(usize, 8), glyphs.len);
+    const w_he = measureLineWidth(&face, "שלום ", px);
+    const w_lat = measureLineWidth(&face, "abc", px);
+    // The Latin run comes first visually (leftmost) in an RTL paragraph…
+    try testing.expectApproxEqAbs(@as(f32, 0), glyphs[0].x, 0.01);
+    // …and the Hebrew run sits to its right, laid out right-to-left internally:
+    // its first logical glyph ends at the paragraph's right edge, its last
+    // glyph starts where the Latin run ended.
+    try testing.expectApproxEqAbs(w_lat + w_he, glyphs[3].x + glyphs[3].advance, 0.05);
+    try testing.expectApproxEqAbs(w_lat, glyphs[7].x, 0.05);
 }
 
 test "shape: invalid UTF-8 yields a measurable result (no crash)" {

@@ -53,6 +53,7 @@ pub const LayoutResult = layout.LayoutResult;
 
 pub const ttf = @import("text/ttf.zig");
 pub const atlas = @import("text/atlas.zig");
+pub const bidi = @import("text/bidi.zig");
 pub const shape = @import("text/shape.zig");
 pub const font = @import("text/font.zig");
 pub const fontset = @import("text/fontset.zig");
@@ -151,6 +152,10 @@ pub const setLinkHandler = view.setLinkHandler;
 pub const setViewport = view.setViewport;
 pub const viewport = view.viewport;
 pub const WrappedText = view.WrappedText;
+/// Text/layout direction (`.ltr` / `.rtl`); set with `View.direction`.
+pub const TextDirection = view.TextDirection;
+/// The mirrored counterpart of a directional icon (null when it has none).
+pub const mirroredIcon = view.mirroredIcon;
 pub const VStack = view.VStack;
 pub const HStack = view.HStack;
 pub const ZStack = view.ZStack;

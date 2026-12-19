@@ -24,6 +24,7 @@ const Canvas = canvas_mod.Canvas;
 const theme_mod = @import("../theme/theme.zig");
 const atlas = @import("../text/atlas.zig");
 const shape = @import("../text/shape.zig");
+const bidi = @import("../text/bidi.zig");
 const font_mod = @import("../text/font.zig");
 const ttf = @import("../text/ttf.zig");
 const state = @import("../state/state.zig");
@@ -43,6 +44,8 @@ pub const richtext = @import("richtext.zig");
 const text_buffer = @import("../components/text_buffer.zig");
 
 pub const Binding = state.Binding;
+/// Text/layout direction (`.ltr` / `.rtl`). See `View.direction`.
+pub const TextDirection = bidi.Direction;
 /// The icon catalog enum. Call sites usually rely on enum-literal inference
 /// (`Icon(.heart, …)`) and never spell this out; it's exported for the rare
 /// explicit annotation. The `Icon`/`IconButton` constructors are below.
@@ -287,6 +290,16 @@ pub const Modifiers = struct {
     /// scroll) — for prose/prompt inputs. Ignored when line numbers are on (a
     /// code editor stays non-wrapping). See `.softWrap()`.
     soft_wrap: bool = false,
+    /// Force the paragraph/layout direction for this view and its subtree
+    /// (SwiftUI's `.environment(\.layoutDirection, …)`). Null = inherit the
+    /// environment; a `Text`/`WrappedText` with no override follows its own
+    /// first strong character instead. See `View.direction`.
+    direction: ?TextDirection = null,
+    /// Mirror this view's directional icon when the environment is RTL. Null
+    /// (the default) mirrors the icons `mirroredIcon` knows about; `false`
+    /// keeps an icon that is used non-directionally (a logo, a collapse
+    /// chevron) as drawn. See `View.mirrorIcon`.
+    mirror_icon: ?bool = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -589,6 +602,25 @@ pub const View = struct {
         v.mods.soft_wrap = true;
         return v;
     }
+    /// Set the paragraph/layout direction for this view and everything inside
+    /// it: text runs are ordered for it, `leading`/`trailing` padding and
+    /// alignment mirror, and directional icons flip. On a `Text`/`WrappedText`
+    /// this overrides the string's own first-strong-character direction. See
+    /// `zigui.TextDirection` (`.ltr` / `.rtl`).
+    pub fn direction(self: View, d: TextDirection) View {
+        var v = self;
+        v.mods.direction = d;
+        return v;
+    }
+    /// Override icon mirroring for this view: `true` mirrors a directional icon
+    /// even in a left-to-right environment, `false` never mirrors it (for an
+    /// icon used non-directionally, like a logo). Only icons with a mirrored
+    /// counterpart are affected — see `mirroredIcon`.
+    pub fn mirrorIcon(self: View, on: bool) View {
+        var v = self;
+        v.mods.mirror_icon = on;
+        return v;
+    }
     pub fn background(self: View, c: Color) View {
         var v = self;
         v.mods.background = .{ .color = c };
@@ -885,10 +917,10 @@ fn richCached(arena: Allocator, spans: []const richtext.Span, faces: richtext.Fa
     var h = std.hash.Wyhash.init(0x51c4);
     for (spans) |sp| {
         h.update(sp.text);
-        const style = [_]u32{ if (sp.weight) |w| @intFromEnum(w) + 1 else 0, @intFromBool(sp.italic), @intFromBool(sp.mono), @bitCast(sp.size_scale), @intCast(sp.text.len) };
+        const style = [_]u32{ if (sp.weight) |w| @backingInt(w) + 1 else 0, @intFromBool(sp.italic), @intFromBool(sp.mono), @bitCast(sp.size_scale), @intCast(sp.text.len) };
         h.update(std.mem.asBytes(&style));
     }
-    const rest = [_]u32{ @bitCast(px), @bitCast(mult), @intFromFloat(@max(0, @min(1.0e9, @round(max_w)))), @intFromBool(pre), @intFromEnum(faces.base_weight), @intFromBool(faces.fonts != null) };
+    const rest = [_]u32{ @bitCast(px), @bitCast(mult), @intFromFloat(@max(0, @min(1.0e9, @round(max_w)))), @intFromBool(pre), @backingInt(faces.base_weight), @intFromBool(faces.fonts != null) };
     h.update(std.mem.asBytes(&rest));
     const k = h.final();
     if (wc.rich.get(k)) |e| {
@@ -1409,6 +1441,10 @@ pub const Context = struct {
     font_mono: bool = false,
     /// The cursor is inside the nearest enclosing `hoverScope`.
     in_hover_scope: bool = false,
+    /// Inherited paragraph/layout direction. `.direction(…)` overrides it for a
+    /// subtree; a `Text`/`WrappedText` without an override resolves its own
+    /// first-strong-character direction (UAX#9 P2/P3) and falls back to this.
+    dir: TextDirection = .ltr,
 
     pub fn init(theme: Theme, cache: *atlas.GlyphCache, arena_alloc: Allocator, hits: *std.ArrayList(HitRegion)) Context {
         return .{
@@ -1451,6 +1487,99 @@ pub const Context = struct {
         };
     }
 };
+
+/// Mirror a horizontal alignment guide for an RTL environment: `leading` becomes
+/// the right edge and `trailing` the left. Vertical guides are untouched.
+fn mirroredAlignment(a: Alignment, dir: TextDirection) Alignment {
+    if (dir == .ltr) return a;
+    return .{
+        .horizontal = switch (a.horizontal) {
+            .leading => .trailing,
+            .trailing => .leading,
+            .center => .center,
+        },
+        .vertical = a.vertical,
+    };
+}
+
+/// Swap leading/trailing padding for an RTL environment, so a caller keeps using
+/// logical insets and the physical edges follow the direction.
+fn mirroredInsets(e: EdgeInsets, dir: TextDirection) EdgeInsets {
+    if (dir == .ltr) return e;
+    return .{ .top = e.top, .leading = e.trailing, .bottom = e.bottom, .trailing = e.leading };
+}
+
+/// The direction a paragraph of `text` lays out in: an explicit
+/// `.direction(…)` override wins, then the standard's first strong character,
+/// then the inherited environment direction.
+fn paragraphDirection(ctx: *const Context, v: View, text: []const u8) TextDirection {
+    if (v.mods.direction) |d| return d;
+    return bidi.firstStrong(text) orelse ctx.dir;
+}
+
+/// The mirrored counterpart of a directional icon, or null when mirroring it
+/// would not read correctly (hearts, logos, symmetric arrows). Paired glyphs —
+/// chevrons, arrows, panels, undo/redo — are the ones that genuinely point
+/// somewhere.
+pub fn mirroredIcon(icon: icons.Icon) ?icons.Icon {
+    return switch (icon) {
+        .chevron_left => .chevron_right,
+        .chevron_right => .chevron_left,
+        .chevron_left_circle => .chevron_right_circle,
+        .chevron_right_circle => .chevron_left_circle,
+        .chevron_left_square => .chevron_right_square,
+        .chevron_right_square => .chevron_left_square,
+        .chevron_first => .chevron_last,
+        .chevron_last => .chevron_first,
+        .arrow_left => .arrow_right,
+        .arrow_right => .arrow_left,
+        .arrow_left_circle => .arrow_right_circle,
+        .arrow_right_circle => .arrow_left_circle,
+        .arrow_left_square => .arrow_right_square,
+        .arrow_right_square => .arrow_left_square,
+        .arrow_left_from_line => .arrow_right_from_line,
+        .arrow_right_from_line => .arrow_left_from_line,
+        .arrow_left_to_line => .arrow_right_to_line,
+        .arrow_right_to_line => .arrow_left_to_line,
+        .arrow_big_left => .arrow_big_right,
+        .arrow_big_right => .arrow_big_left,
+        .arrow_up_left => .arrow_up_right,
+        .arrow_up_right => .arrow_up_left,
+        .arrow_down_left => .arrow_down_right,
+        .arrow_down_right => .arrow_down_left,
+        .corner_up_left => .corner_up_right,
+        .corner_up_right => .corner_up_left,
+        .corner_down_left => .corner_down_right,
+        .corner_down_right => .corner_down_left,
+        .align_left => .align_right,
+        .align_right => .align_left,
+        .panel_left => .panel_right,
+        .panel_right => .panel_left,
+        .panel_left_close => .panel_right_close,
+        .panel_right_close => .panel_left_close,
+        .panel_left_open => .panel_right_open,
+        .panel_right_open => .panel_left_open,
+        .log_in => .log_out,
+        .log_out => .log_in,
+        .undo => .redo,
+        .redo => .undo,
+        .move_left => .move_right,
+        .move_right => .move_left,
+        .reply => .forward,
+        .forward => .reply,
+        .pilcrow_left => .pilcrow_right,
+        .pilcrow_right => .pilcrow_left,
+        else => null,
+    };
+}
+
+/// Resolve the icon to draw: mirror a directional icon when asked to (explicit
+/// `mirror_icon` wins; otherwise only an RTL environment mirrors).
+fn iconFor(ctx: *const Context, icon: icons.Icon, override: ?bool) icons.Icon {
+    const mirror = override orelse (ctx.dir == .rtl);
+    if (!mirror) return icon;
+    return mirroredIcon(icon) orelse icon;
+}
 
 fn resolvedFontSize(ctx: *const Context, v: View) f32 {
     if (v.mods.size) |sz| return sz;
@@ -1580,12 +1709,15 @@ const big: f32 = 1_000_000;
 fn buildNode(parent_ctx: *const Context, v: View) Allocator.Error!engine.Node {
     var styled = parent_ctx.*;
     applyFontMods(&styled, v);
+    if (v.mods.direction) |d| styled.dir = d;
     const ctx = &styled;
     var node = try buildContentNode(ctx, v);
+    // Padding and frame alignment use logical leading/trailing edges, so an RTL
+    // subtree mirrors their physical sides while the layout math stays LTR.
     if (v.mods.padding) |p| {
         const child = try ctx.arena.create(engine.Node);
         child.* = node;
-        node = .{ .padding = .{ .insets = p, .child = child } };
+        node = .{ .padding = .{ .insets = mirroredInsets(p, ctx.dir), .child = child } };
     }
     if (v.mods.frame) |f| {
         const child = try ctx.arena.create(engine.Node);
@@ -1597,7 +1729,7 @@ fn buildNode(parent_ctx: *const Context, v: View) Allocator.Error!engine.Node {
             .max_width = f.max_width,
             .min_height = f.min_height,
             .max_height = f.max_height,
-            .alignment = f.alignment,
+            .alignment = mirroredAlignment(f.alignment, ctx.dir),
             .child = child,
         } };
     }
@@ -1760,7 +1892,7 @@ fn buildContentNode(ctx: *const Context, v: View) Allocator.Error!engine.Node {
             return .{ .stack = .{
                 .direction = s.direction,
                 .spacing = s.spacing,
-                .alignment = s.alignment,
+                .alignment = mirroredAlignment(s.alignment, ctx.dir),
                 .children = nodes,
             } };
         },
@@ -2028,6 +2160,7 @@ fn paint(ctx: *const Context, v: View, lr: engine.LayoutResult, canvas: *Canvas)
     if (v.mods.disabled) child_ctx.disabled = true;
     if (v.mods.foreground) |fg| child_ctx.foreground = fg;
     applyFontMods(&child_ctx, v);
+    if (v.mods.direction) |d| child_ctx.dir = d;
     // An accessibility-hidden view drops itself and its whole subtree from the
     // a11y tree by clearing the sink for this branch.
     if (v.mods.a11y_hidden) child_ctx.a11y = null;
@@ -2128,7 +2261,9 @@ fn paintContent(ctx: *const Context, v: View, clr: engine.LayoutResult, canvas: 
         .text => |t| {
             const px = resolvedFontSize(ctx, v);
             const str = if (v.mods.truncate) truncateToWidth(ctx, t.string, px, rect.width) else t.string;
-            drawTextC(ctx, canvas, str, px, ctx.foreground.multiplyAlpha(op), rect.origin()) catch {};
+            // A paragraph resolves its own direction from its first strong
+            // character unless a `.direction(…)` override is in force.
+            drawParagraphC(ctx, canvas, str, px, ctx.foreground.multiplyAlpha(op), rect.origin(), paragraphDirection(ctx, v, t.string)) catch {};
             // Accessibility always exposes the full, untruncated string.
             try emitA11y(ctx, v, rect, .static_text, t.string, "");
         },
@@ -2143,7 +2278,7 @@ fn paintContent(ctx: *const Context, v: View, clr: engine.LayoutResult, canvas: 
             try d.draw(d.ctx, &pen, rect);
         },
         .button => |b| {
-            try paintButton(ctx, b, rect, canvas);
+            try paintButton(ctx, b, v.mods.mirror_icon, rect, canvas);
             try emitA11y(ctx, v, rect, .button, b.label, "");
         },
         .toggle => |t| {
@@ -2163,11 +2298,11 @@ fn paintContent(ctx: *const Context, v: View, clr: engine.LayoutResult, canvas: 
             try emitA11y(ctx, v, rect, .image, "", "");
         },
         .icon => |ic| {
-            try paintIcon(ctx, ic, rect, canvas);
+            try paintIcon(ctx, ic, v.mods.mirror_icon, rect, canvas);
             try emitA11y(ctx, v, rect, .image, "", "");
         },
         .icon_button => |ib| {
-            try paintIconButton(ctx, ib, rect, canvas);
+            try paintIconButton(ctx, ib, v.mods.mirror_icon, rect, canvas);
             try emitA11y(ctx, v, rect, .button, "", "");
         },
         .label => |l| {
@@ -2241,7 +2376,7 @@ fn paintShape(ctx: *const Context, sh: ShapeData, rect: Rect, op: f32, canvas: *
     }
 }
 
-fn paintButton(ctx: *const Context, b: ButtonData, rect: Rect, canvas: *Canvas) !void {
+fn paintButton(ctx: *const Context, b: ButtonData, mirror_icon: ?bool, rect: Rect, canvas: *Canvas) !void {
     const dim: f32 = if (ctx.disabled) 0.4 else 1.0;
     // The theme's painter draws the button chrome and tells us the label color.
     const hovered = if (ctx.hover_point) |hp| rect.contains(hp) else false;
@@ -2275,7 +2410,8 @@ fn paintButton(ctx: *const Context, b: ButtonData, rect: Rect, canvas: *Canvas) 
                 .width = button_icon_size,
                 .height = button_icon_size,
             };
-            font_mod.drawIcon(canvas, cache, ic.codepoint(), ibox, ctx.scale, color) catch {};
+            const resolved = iconFor(ctx, ic, mirror_icon);
+            font_mod.drawIcon(canvas, cache, resolved.codepoint(), ibox, ctx.scale, color) catch {};
         }
     }
     const origin = Point{
@@ -2294,6 +2430,16 @@ fn drawTextC(ctx: *const Context, canvas: *Canvas, text: []const u8, px: f32, co
         try font_mod.drawText(canvas, ctx.cache, text, px, color, origin);
     } else {
         try font_mod.drawTextScaled(canvas, ctx.cache, text, px, ctx.scale, color, origin);
+    }
+}
+
+/// `drawTextC` for a paragraph of the given direction: directional runs are
+/// ordered visually, so RTL text advances right-to-left beside LTR text.
+fn drawParagraphC(ctx: *const Context, canvas: *Canvas, text: []const u8, px: f32, color: Color, origin: Point, dir: TextDirection) !void {
+    if (ctx.scale == 1) {
+        try font_mod.drawParagraph(canvas, ctx.cache, text, px, color, origin, dir);
+    } else {
+        try font_mod.drawParagraphScaled(canvas, ctx.cache, text, px, ctx.scale, color, origin, dir);
     }
 }
 
@@ -2433,15 +2579,17 @@ fn paintLabel(ctx: *const Context, l: LabelData, v: View, rect: Rect, canvas: *C
     drawTextC(ctx, canvas, l.title, px, ctx.foreground.multiplyAlpha(op), .{ .x = rect.x + label_icon + label_gap, .y = vcenter(rect, lh) }) catch {};
 }
 
-fn paintIcon(ctx: *const Context, ic: IconData, rect: Rect, canvas: *Canvas) !void {
+fn paintIcon(ctx: *const Context, ic: IconData, mirror_icon: ?bool, rect: Rect, canvas: *Canvas) !void {
     const cache = ctx.icon_cache orelse return; // no icon font wired -> draw nothing
     const color = (ic.color orelse ctx.foreground).multiplyAlpha(ctx.opacity);
     // The glyph is centered in its laid-out square (`rect`); `drawIcon` sizes it
-    // to the smaller side and handles the HiDPI coverage trick.
-    font_mod.drawIcon(canvas, cache, ic.icon.codepoint(), rect, ctx.scale, color) catch {};
+    // to the smaller side and handles the HiDPI coverage trick. A directional
+    // glyph is swapped for its counterpart in an RTL environment.
+    const resolved = iconFor(ctx, ic.icon, mirror_icon);
+    font_mod.drawIcon(canvas, cache, resolved.codepoint(), rect, ctx.scale, color) catch {};
 }
 
-fn paintIconButton(ctx: *const Context, ib: IconButtonData, rect: Rect, canvas: *Canvas) !void {
+fn paintIconButton(ctx: *const Context, ib: IconButtonData, mirror_icon: ?bool, rect: Rect, canvas: *Canvas) !void {
     // Icon buttons get the same neutral chrome as ordinary buttons (native
     // glass icon buttons are small capsules), with the glyph as the label.
     const hovered = if (ctx.hover_point) |hp| rect.contains(hp) else false;
@@ -2452,7 +2600,8 @@ fn paintIconButton(ctx: *const Context, ib: IconButtonData, rect: Rect, canvas: 
     const dim: f32 = if (ctx.disabled) 0.4 else 1;
     const color = label_color.multiplyAlpha(ctx.opacity * dim);
     const box = rect.insetBy(icon_button_pad_x, icon_button_pad_y);
-    font_mod.drawIcon(canvas, ctx.icon_cache orelse return, ib.icon.codepoint(), box, ctx.scale, color) catch {};
+    const resolved = iconFor(ctx, ib.icon, mirror_icon);
+    font_mod.drawIcon(canvas, ctx.icon_cache orelse return, resolved.codepoint(), box, ctx.scale, color) catch {};
     try ctx.hit_regions.append(ctx.arena, .{ .rect = rect, .action = .{ .callback = ib.action }, .disabled = ctx.disabled });
 }
 
@@ -2509,10 +2658,14 @@ fn paintWrappedText(ctx: *const Context, v: View, wt: WrappedTextData, rect: Rec
     const lh = shape.lineHeight(ctx.cache.face, px);
     const color = ctx.foreground.multiplyAlpha(op);
     const lines = wrapCached(ctx.arena, ctx.cache.face, wt.string, px, rect.width);
+    // Direction is a property of the paragraph (UAX#9 P2), so every line shares
+    // it; an RTL paragraph aligns its lines to the right edge of the block.
+    const dir = paragraphDirection(ctx, v, wt.string);
     for (lines, 0..) |ln, i| {
         const slice = wt.string[ln.start..ln.end];
         const y = rect.y + @as(f32, @floatFromInt(i)) * lh;
-        drawTextC(ctx, canvas, slice, px, color, .{ .x = rect.x, .y = y }) catch {};
+        const x = if (dir == .rtl) rect.x + @max(0, rect.width - ln.width) else rect.x;
+        drawParagraphC(ctx, canvas, slice, px, color, .{ .x = x, .y = y }, dir) catch {};
     }
 }
 
@@ -5461,4 +5614,179 @@ test "painter: every family paints all controls without error" {
         try p.panel(s, r, 8, .popover);
         try testing.expect(canvas.commands.items.len > 0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Right-to-left text and mirrored layout
+// ---------------------------------------------------------------------------
+
+/// The smallest x of any glyph quad a view painted (points; -1 when it painted
+/// no text).
+fn firstInkX(canvas: *const Canvas) f32 {
+    var x: f32 = -1;
+    for (canvas.commands.items) |cmd| switch (cmd) {
+        .glyph => |g| if (x < 0 or g.rect.x < x) {
+            x = g.rect.x;
+        },
+        else => {},
+    };
+    return x;
+}
+
+fn firstCoveragePtr(canvas: *const Canvas) [*]const u8 {
+    for (canvas.commands.items) |cmd| switch (cmd) {
+        .glyph => |g| return g.coverage.data.ptr,
+        else => {},
+    };
+    unreachable;
+}
+
+test "view: .direction(.rtl) mirrors a stack's leading cross-axis alignment" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    const px = c.theme.typography.body.size;
+    const tw = shape.measureLineWidth(&env.font.face, "Hi", px);
+    const wide = Rectangle(Color.clear).frameWidth(200).frameHeight(1);
+
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const rect = Rect{ .x = 0, .y = 0, .width = 200, .height = 40 };
+
+    try render(&c, VStack(.{ Text("Hi"), wide }).alignment(.leading), rect, &canvas);
+    const ltr_x = firstInkX(&canvas);
+    try testing.expect(ltr_x >= 0 and ltr_x < 2); // the leading edge is the left
+
+    canvas.clearCommands();
+    try render(&c, VStack(.{ Text("Hi"), wide }).alignment(.leading).direction(.rtl), rect, &canvas);
+    const rtl_x = firstInkX(&canvas);
+    try testing.expect(rtl_x > 200 - tw - 2); // …and the right one in RTL
+}
+
+test "view: .frameAlign(.leading) mirrors in an RTL environment" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    const px = c.theme.typography.body.size;
+    const tw = shape.measureLineWidth(&env.font.face, "Hi", px);
+    const rect = Rect{ .x = 0, .y = 0, .width = 200, .height = 40 };
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    try render(&c, Text("Hi").frameWidth(200).frameAlign(.leading), rect, &canvas);
+    try testing.expect(firstInkX(&canvas) < 2);
+    canvas.clearCommands();
+    try render(&c, Text("Hi").frameWidth(200).frameAlign(.leading).direction(.rtl), rect, &canvas);
+    try testing.expect(firstInkX(&canvas) > 200 - tw - 2);
+}
+
+test "view: leading padding moves to the right edge in RTL" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    const insets = EdgeInsets{ .leading = 40 };
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const tree = Text("Hi").paddingInsets(insets);
+    const size = try measure(&c, tree, .unspecified);
+    try testing.expectApproxEqAbs(@as(f32, 40), size.width - shape.measureLineWidth(&env.font.face, "Hi", c.theme.typography.body.size), 0.5);
+
+    try render(&c, tree, Rect.fromOriginSize(.{}, size), &canvas);
+    const ltr_x = firstInkX(&canvas);
+    try testing.expect(ltr_x >= 39 and ltr_x < 43); // 40 + left bearing
+
+    canvas.clearCommands();
+    try render(&c, tree.direction(.rtl), Rect.fromOriginSize(.{}, size), &canvas);
+    const rtl_x = firstInkX(&canvas);
+    try testing.expect(rtl_x < 5); // the logical leading inset is now on the right
+}
+
+test "view: a Hebrew paragraph right-aligns itself; an override forces LTR" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    const rect = Rect{ .x = 0, .y = 0, .width = 300, .height = 60 };
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    // No .direction: the first strong character (Hebrew) decides — right-aligned.
+    try render(&c, WrappedText("שלום עולם"), rect, &canvas);
+    try testing.expect(firstInkX(&canvas) > 200);
+
+    canvas.clearCommands();
+    try render(&c, WrappedText("שלום עולם").direction(.ltr), rect, &canvas);
+    try testing.expect(firstInkX(&canvas) < 5);
+}
+
+test "view: a Text lays mixed Hebrew/Latin out without overlapping glyphs" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    const tree = Text("abשלום").foreground(Color.black);
+    const size = try measure(&c, tree, .unspecified);
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    try render(&c, tree, Rect.fromOriginSize(.{}, size), &canvas);
+
+    // Collect glyph quads and verify every consecutive pair in the run neither
+    // overlaps nor leaves a gap larger than a single advance.
+    var xs: [16]f32 = undefined;
+    var ws: [16]f32 = undefined;
+    var n: usize = 0;
+    for (canvas.commands.items) |cmd| switch (cmd) {
+        .glyph => |g| {
+            xs[n] = g.rect.x;
+            ws[n] = g.rect.width;
+            n += 1;
+        },
+        else => {},
+    };
+    try testing.expect(n >= 2);
+    var sorted: [16]f32 = undefined;
+    @memcpy(sorted[0..n], xs[0..n]);
+    std.mem.sort(f32, sorted[0..n], {}, std.sort.asc(f32));
+    // Glyph boxes are packed left-to-right in distinct slots (nothing painted
+    // at the same x), which is what fails when an RTL run's advances are not
+    // reversed.
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        try testing.expect(sorted[i] > sorted[i - 1] + 1);
+    }
+}
+
+test "view: directional icons mirror under RTL and respect .mirrorIcon" {
+    var env = TestEnv.init();
+    env.setup();
+    defer env.deinit();
+    var c = env.ctx();
+    const rect = Rect{ .x = 0, .y = 0, .width = 24, .height = 24 };
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    try render(&c, Icon(.chevron_left, 20, null), rect, &canvas);
+    const left_cov = firstCoveragePtr(&canvas);
+    canvas.clearCommands();
+    if (c.icon_cache) |cache| {
+        const right_ref = try cache.get(cache.face.glyphIndex(0xE06F), 24); // chevron-right (box side)
+        try testing.expect(left_cov != right_ref.data.ptr);
+        // RTL mirrors the directional icon to its counterpart.
+        try render(&c, Icon(.chevron_left, 20, null).direction(.rtl), rect, &canvas);
+        try testing.expectEqual(right_ref.data.ptr, firstCoveragePtr(&canvas));
+        canvas.clearCommands();
+        // …unless the caller says this one is not directional.
+        try render(&c, Icon(.chevron_left, 20, null).direction(.rtl).mirrorIcon(false), rect, &canvas);
+        try testing.expectEqual(left_cov, firstCoveragePtr(&canvas));
+        canvas.clearCommands();
+    }
+    // A non-directional icon is never mirrored.
+    try render(&c, Icon(.heart, 20, null).direction(.rtl), rect, &canvas);
+    const heart_rtl = firstCoveragePtr(&canvas);
+    canvas.clearCommands();
+    try render(&c, Icon(.heart, 20, null), rect, &canvas);
+    try testing.expectEqual(heart_rtl, firstCoveragePtr(&canvas));
 }

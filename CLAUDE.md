@@ -443,6 +443,31 @@ subtree (drops it and its descendants). The **native platform bridge**
 (NSAccessibility / AT-SPI / UIA) that consumes this tree is still a separable
 follow-up in `app.zig`/`src/platform/`.
 
+### Text direction — RTL / bidi (`TextDirection`, `.direction(…)`)
+`src/text/bidi.zig` is a deliberately small UAX#9 subset: **P2/P3** paragraph
+direction (first strong character, skipping isolate spans; no strong character →
+the environment's direction, LTR by default), **X1-X5 (simplified)** run
+splitting over strong L / strong R+AL / numerals-as-LTR, and **L1/L2
+(simplified)** visual run order. `shape.layoutLineDir` places an RTL run's glyphs
+right-to-left inside its advance width, and `shape.layoutParagraph` orders the
+runs for the paragraph direction; `font.drawParagraph`/`drawParagraphScaled`
+paint them. A `Text`/`WrappedText` resolves its own direction from its first
+strong character unless a `.direction(…)` override is in force.
+
+The `Modifiers.direction` override is inherited through `Context.dir`, and it
+mirrors what is genuinely directional: frame `.frameAlign`, stack `.alignment`
+and `EdgeInsets.leading`/`.trailing` are flipped by `mirroredAlignment`/
+`mirroredInsets` at lowering time (the layout engine itself stays LTR), an RTL
+wrapped paragraph aligns its lines to the right edge, and `Icon`/`IconButton`/
+button glyphs swap to their counterpart via `mirroredIcon` (chevrons, arrows,
+panels, undo/redo, … — `.mirrorIcon(false)` opts an icon out; non-directional
+icons are never touched). Not implemented, on purpose: embeddings/overrides
+(LRE/RLE/LRO/RLO/PDF), the W/H/N/I neutral rules, paired-punctuation mirroring,
+Arabic joining/contextual shaping, and shaping combining marks — and `RichText`
+is left LTR for now (its per-span layout is separate). Also note the bundled
+Inter has no Hebrew/Arabic glyphs: wire a fallback face (`face.fallback`) to see
+shaped letters instead of `.notdef` boxes.
+
 ### Materials / blur — `blur_rect` + box blur
 `DrawCommand.blur_rect{rect, radius, sigma, tint}` (`canvas.zig`) is implemented in
 `raster.zig` as a separable box blur that reads from a **scratch snapshot** of the

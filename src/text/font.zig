@@ -7,6 +7,7 @@ const std = @import("std");
 const ttf = @import("ttf.zig");
 const atlas = @import("atlas.zig");
 const shape = @import("shape.zig");
+const bidi = @import("bidi.zig");
 const geom = @import("../layout/geometry.zig");
 const Color = @import("../render/color.zig").Color;
 const Canvas = @import("../render/canvas.zig").Canvas;
@@ -124,6 +125,74 @@ pub fn drawTextScaled(
     defer canvas.allocator.free(glyphs);
     for (glyphs) |pg| {
         const raster = try cache.getFace(pg.face, pg.glyph, device_px);
+        if (raster.width == 0 or raster.height == 0) continue; // whitespace
+        const rect = Rect{
+            .x = pg.x + @as(f32, @floatFromInt(raster.left)) / scale,
+            .y = baseline - @as(f32, @floatFromInt(raster.top)) / scale,
+            .width = @as(f32, @floatFromInt(raster.width)) / scale,
+            .height = @as(f32, @floatFromInt(raster.height)) / scale,
+        };
+        try canvas.drawGlyphGamma(rect, color, .{
+            .width = raster.width,
+            .height = raster.height,
+            .data = raster.data,
+        }, g_text_gamma);
+    }
+}
+
+/// Paint `text` as one paragraph whose direction is `dir`: directional runs are
+/// ordered visually (see `shape.layoutParagraph`), so an RTL run advances
+/// right-to-left while adjacent Latin and numerals stay left-to-right.
+pub fn drawParagraph(
+    canvas: *Canvas,
+    cache: *atlas.GlyphCache,
+    text: []const u8,
+    pixel_size: f32,
+    color: Color,
+    origin: Point,
+    dir: bidi.Direction,
+) !void {
+    const face = cache.face;
+    const baseline = origin.y + shape.ascentPixels(face, pixel_size);
+    const glyphs = try shape.layoutParagraph(canvas.allocator, face, text, pixel_size, origin.x, dir);
+    defer canvas.allocator.free(glyphs);
+    try paintGlyphs(canvas, cache, glyphs, pixel_size, 1, color, baseline);
+}
+
+/// Like `drawParagraph`, but with `drawTextScaled`'s device-resolution glyph
+/// coverage for HiDPI (`renderScaled` scales the quads afterwards).
+pub fn drawParagraphScaled(
+    canvas: *Canvas,
+    cache: *atlas.GlyphCache,
+    text: []const u8,
+    pixel_size: f32,
+    scale: f32,
+    color: Color,
+    origin: Point,
+    dir: bidi.Direction,
+) !void {
+    const face = cache.face;
+    const baseline = origin.y + shape.ascentPixels(face, pixel_size);
+    const glyphs = try shape.layoutParagraph(canvas.allocator, face, text, pixel_size, origin.x, dir);
+    defer canvas.allocator.free(glyphs);
+    try paintGlyphs(canvas, cache, glyphs, pixel_size, scale, color, baseline);
+}
+
+/// Emit one tinted coverage quad per positioned glyph. `scale` is the HiDPI
+/// factor: coverage is rasterized at `pixel_size * scale` and the bearings are
+/// divided back into points, so the later ×scale lands them 1:1 (see
+/// `drawTextScaled`).
+fn paintGlyphs(
+    canvas: *Canvas,
+    cache: *atlas.GlyphCache,
+    glyphs: []const shape.PositionedGlyph,
+    pixel_size: f32,
+    scale: f32,
+    color: Color,
+    baseline: f32,
+) !void {
+    for (glyphs) |pg| {
+        const raster = try cache.getFace(pg.face, pg.glyph, pixel_size * scale);
         if (raster.width == 0 or raster.height == 0) continue; // whitespace
         const rect = Rect{
             .x = pg.x + @as(f32, @floatFromInt(raster.left)) / scale,
@@ -265,6 +334,46 @@ test "drawText: renders an emoji through the fallback face" {
         }
     }
     try testing.expect(dark > 20);
+}
+
+fn firstCoverage(canvas: *const Canvas) [*]const u8 {
+    return switch (canvas.commands.items[0]) {
+        .glyph => |g| g.coverage.data.ptr,
+        else => unreachable,
+    };
+}
+
+test "drawParagraph: paragraph direction reorders the runs it paints" {
+    const font = Font.default();
+    var cache = atlas.GlyphCache.init(testing.allocator, &font.face);
+    defer cache.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const text = "a\u{5E9}b"; // Latin, Hebrew, Latin
+    const a = (try cache.get(font.face.glyphIndex('a'), 32)).data.ptr;
+    const b = (try cache.get(font.face.glyphIndex('b'), 32)).data.ptr;
+
+    try drawParagraph(&canvas, &cache, text, 32, Color.black, .{ .x = 0, .y = 0 }, .ltr);
+    try testing.expectEqual(a, firstCoverage(&canvas));
+    canvas.clearCommands();
+
+    // In an RTL paragraph the trailing Latin run comes first visually.
+    try drawParagraph(&canvas, &cache, text, 32, Color.black, .{ .x = 0, .y = 0 }, .rtl);
+    try testing.expectEqual(b, firstCoverage(&canvas));
+}
+
+test "drawParagraphScaled: HiDPI path paints a paragraph" {
+    const font = Font.default();
+    var cache = atlas.GlyphCache.init(testing.allocator, &font.face);
+    defer cache.deinit();
+    var canvas = Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    try drawParagraphScaled(&canvas, &cache, "abc", 16, 2, Color.black, .{ .x = 0, .y = 0 }, .rtl);
+    try testing.expectEqual(@as(usize, 3), canvas.count());
+    switch (canvas.commands.items[0]) {
+        .glyph => |g| try testing.expect(g.rect.width > 0),
+        else => return error.ExpectedGlyph,
+    }
 }
 
 test "drawText: whitespace produces no glyph commands" {

@@ -256,7 +256,7 @@ test "shape: wrapText breaks on width and on newlines" {
 test "shape: wrapText breaks an unbreakable over-long word mid-token" {
     var face = try ttf.Font.parse(ttf.inter_ttf);
     // A path-like token with no spaces, wrapped far narrower than its width.
-    const token = "/Users/david/models/unsloth/FLUX.2-klein-4B-GGUF.safetensors";
+    const token = "/Users/me/models/unsloth/FLUX.2-klein-4B-GGUF.safetensors";
     const max = measureLineWidth(&face, token, 16) / 3;
     const lines = try wrapText(testing.allocator, &face, token, 16, max);
     defer testing.allocator.free(lines);

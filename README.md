@@ -30,6 +30,18 @@ chat/image/video/voice desktop app:
 
 ![zig-ai](docs/zig-ai.png)
 
+### Zii desktop app
+
+Zii is a desktop AI assistant built with zigui. In this demo, the agent writes
+a shell script and runs it. Expandable cards show the command and its output
+inside the conversation.
+
+![Zii in dark mode showing the agent writing hello.sh and running it to print hello](docs/zii-agent.png)
+
+| Chat with Markdown and syntax highlighting | Interface settings with theme and text controls |
+|---|---|
+| [![Zii chat showing a nested list and a Python code block](docs/zii-chat.png)](docs/zii-chat.png) | [![Zii settings showing appearance, accent color, text size and chat width](docs/zii-settings.png)](docs/zii-settings.png) |
+
 ## Why
 
 SwiftUI is the gold standard for ergonomic, good-looking native UI — but it is
@@ -151,8 +163,9 @@ zig build test --summary all
 zig build docs            # API docs into zig-out/docs
 ```
 
-Run the demo apps (require SDL3 — `brew install sdl3` on macOS,
-`apt install libsdl3-dev` on Linux):
+Run the demo apps. SDL3 is a Zig package dependency (castholm/SDL), fetched and
+compiled from source on first build and linked statically — nothing to install
+but Zig. (`-Dsdl3-prefix=<dir>` links a prebuilt SDL3 instead.)
 
 ```sh
 zig build run-showcase               # the kitchen-sink gallery: every component,
@@ -163,6 +176,21 @@ zig build showcase edit              # build the examples without running them
 # Render one frame to a BMP without a window (great for screenshots / CI);
 # add --gpu to render it through the real GPU pipeline instead:
 ./zig-out/bin/showcase --screenshot out.bmp [section] [--dark] [--accent N] [--gpu]
+```
+
+The Makefile provides optional convenience targets that wrap `zig build` for each
+supported target triple. `zig build` remains the primary build interface.
+
+```sh
+make demo                            # build (ReleaseFast) + launch the showcase
+make windows | linux | linux-arm64 | macos-arm64   # cross-build both examples
+                                     # into zig-out/<target>/bin (`make cross` = all)
+                                     # Windows builds are GUI apps (no console);
+                                     # add -Dwindows-console=true to see logs
+                                     # App icon: assets/icon/zigz.svg; regenerate the
+                                     # .ico/.png with tools/icon/mkico.py
+                                     # Linux: run `showcase --install-desktop` once so
+                                     # GNOME/Wayland shows the icon (adds a .desktop entry)
 ```
 
 > If the software fallback is in use, run with `-Doptimize=ReleaseFast` for
